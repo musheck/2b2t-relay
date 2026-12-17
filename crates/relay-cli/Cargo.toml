@@ -1,0 +1,18 @@
+[package]
+name = "relay-cli"
+description = "Interactive test client for 2B2T Relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "2b2t-relay-cli"
+path = "src/main.rs"
+
+[dependencies]
+relay-client.workspace = true
+relay-protocol.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde_json.workspace = true

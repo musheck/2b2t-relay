@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = ["crates/relay-protocol", "crates/relay-server", "crates/relay-client", "crates/relay-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/musheck/2b2t-relay"
+rust-version = "1.85"
+
+[workspace.dependencies]
+relay-protocol = { path = "crates/relay-protocol" }
+relay-client = { path = "crates/relay-client" }
+relay-server = { path = "crates/relay-server" }
+
+# crypto (RustCrypto + dalek)
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+rsa = "0.9"
+rand_core = { version = "0.6", features = ["getrandom"] }
+subtle = "2"
+
+# encoding
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+toml = "0.8"
+
+# runtime / net
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-std", "io-util"] }
+axum = { version = "0.8", features = ["ws"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+# storage, cli, logs
+redb = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# RSA key generation and signing are very slow unoptimised; optimise dependencies in debug builds.
+[profile.dev.package."*"]
+opt-level = 2

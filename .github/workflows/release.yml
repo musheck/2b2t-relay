@@ -1,0 +1,33 @@
+name: Release
+# Trigger: push a tag like v0.1.0, or publish a release for such a tag on GitHub.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zig and cargo-zigbuild (static musl builds for x86_64 and aarch64)
+        run: |
+          pip install ziglang==0.13.0 cargo-zigbuild==0.19.8
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - name: Build
+        run: |
+          mkdir dist
+          for t in x86_64 aarch64; do
+            cargo zigbuild --release --locked -p relay-server --target $t-unknown-linux-musl
+            cp target/$t-unknown-linux-musl/release/2b2t-relay dist/2b2t-relay-$t-linux
+          done
+          cd dist && sha256sum 2b2t-relay-* > SHA256SUMS && cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+          fi
