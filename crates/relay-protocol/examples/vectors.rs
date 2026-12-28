@@ -46,13 +46,20 @@ fn main() {
     // A fake Mojang key and a player certificate it issued for the sender.
     let mojang = RsaPrivateKey::new(&mut rng, 2048).unwrap();
     let profile = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-    let profile_der = profile.to_public_key().to_public_key_der().unwrap().as_bytes().to_vec();
+    let profile_der = profile
+        .to_public_key()
+        .to_public_key_der()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     let expires: i64 = 1_800_000_000_000;
     let mut signed = Vec::new();
     signed.extend_from_slice(&sender_uuid);
     signed.extend_from_slice(&expires.to_be_bytes());
     signed.extend_from_slice(&profile_der);
-    let cert_sig = rsa::pkcs1v15::SigningKey::<Sha1>::new(mojang.clone()).sign_with_rng(&mut rng, &signed).to_vec();
+    let cert_sig = rsa::pkcs1v15::SigningKey::<Sha1>::new(mojang.clone())
+        .sign_with_rng(&mut rng, &signed)
+        .to_vec();
     let cert = PlayerCertificate {
         private_key: profile.clone(),
         public_key_der: profile_der.clone(),
@@ -66,8 +73,19 @@ fn main() {
     // An envelope from sender to recipient.
     let id = [9u8; 16];
     let text = "pearl me pls \u{2709}";
-    let pt = Plaintext { timestamp_ms: created, message_id: id, to: recipient_uuid, text: text.into() }.encode().unwrap();
-    let party = Party { uuid: recipient_uuid, device: recipient.device, ik_dh: recipient.ik_dh_public() };
+    let pt = Plaintext {
+        timestamp_ms: created,
+        message_id: id,
+        to: recipient_uuid,
+        text: text.into(),
+    }
+    .encode()
+    .unwrap();
+    let party = Party {
+        uuid: recipient_uuid,
+        device: recipient.device,
+        ik_dh: recipient.ik_dh_public(),
+    };
     let env = seal(&sender, &sender_uuid, &[party], &id, &pt).unwrap();
 
     let out = json!({
