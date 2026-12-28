@@ -246,8 +246,12 @@ impl Store {
         Ok(LoginOutcome { removed })
     }
 
-    /// Queues one message for each target device, all or nothing.
-    /// Re-sending the same message id to a device is a no-op.
+    /// Queues one message for each target device and returns the devices that now hold it.
+    ///
+    /// A sender who already has `max_per_sender` messages waiting for a device loses their own
+    /// oldest one there, so a device that never comes back (an old install) cannot block that
+    /// sender. A device with `max_per_device` messages from others is skipped. Re-sending the
+    /// same message id to a device is a no-op that still counts as held.
     pub fn enqueue(
         &self,
         targets: &[DevKey],
@@ -256,8 +260,9 @@ impl Store {
         sender: &Uuid,
         max_per_device: u64,
         max_per_sender: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<DevKey>> {
         let tx = self.db.begin_write()?;
+        let mut held = Vec::with_capacity(targets.len());
         {
             let mut queue = tx.open_table(QUEUE)?;
             let mut ids = tx.open_table(QUEUE_IDS)?;
@@ -265,27 +270,62 @@ impl Store {
             let mut meta = tx.open_table(META)?;
             let mut seq = meta.get("seq")?.map(|v| v.value()).unwrap_or(0);
             let body = serde_json::to_vec(msg)?;
+            let sender_str = msg.from.as_str();
             for dk in targets {
                 if ids.get(idkey(dk, message_id).as_slice())?.is_some() {
+                    held.push(*dk);
                     continue;
+                }
+                let sk = senderkey(dk, sender);
+                let mut from_sender = counts.get(sk.as_slice())?.map(|v| v.value()).unwrap_or(0);
+                if from_sender >= max_per_sender {
+                    // Drop this sender's oldest messages for the device until one slot is free.
+                    let mut drop: Vec<(Vec<u8>, String)> = Vec::new();
+                    for item in
+                        queue.range(qkey(dk, 0).as_slice()..=qkey(dk, u64::MAX).as_slice())?
+                    {
+                        if from_sender - (drop.len() as u64) < max_per_sender {
+                            break;
+                        }
+                        let (k, v) = item?;
+                        if let Ok(m) = serde_json::from_slice::<QueuedMsg>(v.value()) {
+                            if m.from == sender_str {
+                                drop.push((k.value().to_vec(), m.id));
+                            }
+                        }
+                    }
+                    for (k, id) in &drop {
+                        queue.remove(k.as_slice())?;
+                        if let Ok(id) = relay_protocol::unb64_fixed::<16>(id, "id") {
+                            ids.remove(idkey(dk, &id).as_slice())?;
+                        }
+                    }
+                    from_sender = from_sender.saturating_sub(drop.len() as u64);
+                    if from_sender >= max_per_sender {
+                        continue;
+                    }
                 }
                 let total = queue
                     .range(qkey(dk, 0).as_slice()..=qkey(dk, u64::MAX).as_slice())?
                     .count() as u64;
-                let sk = senderkey(dk, sender);
-                let from_sender = counts.get(sk.as_slice())?.map(|v| v.value()).unwrap_or(0);
-                if total >= max_per_device || from_sender >= max_per_sender {
-                    return Err(StoreError::QueueFull);
+                if total >= max_per_device {
+                    if from_sender == 0 {
+                        counts.remove(sk.as_slice())?;
+                    } else {
+                        counts.insert(sk.as_slice(), from_sender)?;
+                    }
+                    continue;
                 }
                 seq += 1;
                 queue.insert(qkey(dk, seq).as_slice(), body.as_slice())?;
                 ids.insert(idkey(dk, message_id).as_slice(), seq)?;
                 counts.insert(sk.as_slice(), from_sender + 1)?;
+                held.push(*dk);
             }
             meta.insert("seq", seq)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(held)
     }
 
     /// Everything queued for a device, oldest first.
@@ -564,40 +604,90 @@ mod tests {
     #[test]
     fn queue_enqueue_ack_dedupe_and_limits() {
         let (_d, s) = tmp();
-        let (u, a, b) = ([9u8; 16], [1u8; 16], [2u8; 16]);
+        let (u, a, b, c) = ([9u8; 16], [1u8; 16], [2u8; 16], [3u8; 16]);
         let (d1, d2) = (devkey(&u, &[1u8; 16]), devkey(&u, &[2u8; 16]));
-        let ids: Vec<MessageId> = (1..=5u8).map(|i| [i; 16]).collect();
-        s.enqueue(&[d1, d2], &msg(&ids[0], &a, 0), &ids[0], &a, 3, 2)
-            .unwrap();
-        s.enqueue(&[d1], &msg(&ids[0], &a, 0), &ids[0], &a, 3, 2)
-            .unwrap(); // duplicate ignored
+        let ids: Vec<MessageId> = (1..=9u8).map(|i| [i; 16]).collect();
+        let held_ids = |d: &DevKey| -> Vec<String> {
+            s.pending(d, 100)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(
+            s.enqueue(&[d1, d2], &msg(&ids[0], &a, 0), &ids[0], &a, 3, 2)
+                .unwrap(),
+            vec![d1, d2]
+        );
+        // Duplicate: nothing new is queued, but the device still holds it.
+        assert_eq!(
+            s.enqueue(&[d1], &msg(&ids[0], &a, 0), &ids[0], &a, 3, 2)
+                .unwrap(),
+            vec![d1]
+        );
+        assert_eq!(s.pending(&d1, 100).unwrap().len(), 1);
         s.enqueue(&[d1], &msg(&ids[1], &a, 1), &ids[1], &a, 3, 2)
             .unwrap();
-        // Per-sender quota: sender `a` has 2 queued for d1.
-        assert!(matches!(
-            s.enqueue(&[d1], &msg(&ids[2], &a, 2), &ids[2], &a, 3, 2),
-            Err(StoreError::QueueFull)
-        ));
-        // Another sender still gets through, up to the device total.
+        // Sender `a` is at its quota for d1: its own oldest message makes room.
+        assert_eq!(
+            s.enqueue(&[d1], &msg(&ids[2], &a, 2), &ids[2], &a, 3, 2)
+                .unwrap(),
+            vec![d1]
+        );
+        assert_eq!(held_ids(&d1), vec![b64(&ids[1]), b64(&ids[2])]);
+        // Another sender fills the device total; a third sender is then skipped for d1 only.
         s.enqueue(&[d1], &msg(&ids[3], &b, 2), &ids[3], &b, 3, 2)
             .unwrap();
-        assert!(matches!(
-            s.enqueue(&[d1], &msg(&ids[4], &b, 2), &ids[4], &b, 3, 2),
-            Err(StoreError::QueueFull)
-        ));
-        let p = s.pending(&d1, 100).unwrap();
-        assert_eq!(p.len(), 3);
-        s.ack(&d1, &[ids[0]]).unwrap();
-        assert_eq!(s.pending(&d1, 100).unwrap().len(), 2);
-        assert_eq!(s.pending(&d2, 100).unwrap().len(), 1);
-        // Acking freed one slot of sender `a`'s quota.
-        s.enqueue(&[d1], &msg(&ids[2], &a, 3), &ids[2], &a, 3, 2)
+        assert_eq!(
+            s.enqueue(&[d1, d2], &msg(&ids[4], &c, 2), &ids[4], &c, 3, 2)
+                .unwrap(),
+            vec![d2]
+        );
+        assert_eq!(s.pending(&d1, 100).unwrap().len(), 3);
+        // `a` evicting its own oldest still works on a full device; nobody else's message goes.
+        s.enqueue(&[d1], &msg(&ids[5], &a, 3), &ids[5], &a, 3, 2)
             .unwrap();
+        assert_eq!(
+            held_ids(&d1),
+            vec![b64(&ids[2]), b64(&ids[3]), b64(&ids[5])]
+        );
+        // Acking frees quota and keeps the per-sender counts in step.
+        s.ack(&d1, &[ids[2], ids[5]]).unwrap();
+        assert_eq!(held_ids(&d1), vec![b64(&ids[3])]);
+        s.enqueue(&[d1], &msg(&ids[6], &a, 4), &ids[6], &a, 3, 2)
+            .unwrap();
+        s.enqueue(&[d1], &msg(&ids[7], &a, 5), &ids[7], &a, 3, 2)
+            .unwrap();
+        assert_eq!(s.pending(&d1, 100).unwrap().len(), 3);
         // Expiry.
         let (msgs, _) = s.sweep(10_000, 5_000, i64::MAX).unwrap();
-        assert_eq!(msgs, 4);
+        assert_eq!(msgs, 5);
         assert!(s.pending(&d1, 100).unwrap().is_empty());
-        s.enqueue(&[d1], &msg(&ids[4], &a, 10_000), &ids[4], &a, 3, 2)
-            .unwrap();
+        assert!(s.pending(&d2, 100).unwrap().is_empty());
+        let tx = s.db.begin_read().unwrap();
+        assert_eq!(tx.open_table(SENDER_COUNTS).unwrap().len().unwrap(), 0);
+        assert_eq!(tx.open_table(QUEUE_IDS).unwrap().len().unwrap(), 0);
+    }
+
+    /// A stale second device (old install) used to fill up and then fail every send to that
+    /// account, and every send from it (the copy to its own old device).
+    #[test]
+    fn stale_device_never_blocks_sends() {
+        let (_d, s) = tmp();
+        let (u, a) = ([9u8; 16], [1u8; 16]);
+        let (live, dead) = (devkey(&u, &[1u8; 16]), devkey(&u, &[2u8; 16]));
+        for i in 0..250u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let held = s
+                .enqueue(&[live, dead], &msg(&id, &a, i as i64), &id, &a, 1000, 100)
+                .unwrap();
+            assert_eq!(held, vec![live, dead]);
+            s.ack(&live, &[id]).unwrap();
+        }
+        assert_eq!(s.pending(&live, 1000).unwrap().len(), 0);
+        let dead_q = s.pending(&dead, 1000).unwrap();
+        assert_eq!(dead_q.len(), 100);
+        assert_eq!(dead_q[0].ts, 150, "keeps the newest 100");
     }
 }

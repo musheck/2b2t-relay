@@ -489,23 +489,30 @@ impl Conn {
         let max = self.st.config.limits.queue_per_device as u64;
         let max_sender = self.st.config.limits.queue_per_sender as u64;
         let (q, t, sender) = (queued.clone(), targets.clone(), s.uuid);
-        match self
+        let held = match self
             .blocking(move |st| st.enqueue(&t, &q, &message_id, &sender, max, max_sender))
             .await
         {
-            Ok(()) => {}
-            Err(StoreError::QueueFull) => {
-                return err(
-                    rid,
-                    ErrorCode::QueueFull,
-                    "the recipient has too many undelivered messages (from you or in total)",
-                )
-            }
+            Ok(held) => held,
             Err(e) => {
                 tracing::error!("enqueue: {e}");
                 return err(rid, ErrorCode::Internal, "storage error");
             }
+        };
+        // Only fail when none of the recipient's devices could take it. Your own other devices
+        // and the recipient's extra devices being full never blocks a send.
+        let to_targets: Vec<DevKey> = to_targets
+            .into_iter()
+            .filter(|d| held.contains(d))
+            .collect();
+        if to_targets.is_empty() {
+            return err(
+                rid,
+                ErrorCode::QueueFull,
+                "the recipient has too many undelivered messages",
+            );
         }
+        let targets = held;
         let msg = queued_to_msg(queued);
         for d in &targets {
             self.st.hub.deliver(d, &msg);
