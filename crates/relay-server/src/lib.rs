@@ -21,6 +21,7 @@ use crate::config::{ClientIpHeader, Config};
 use crate::hub::Hub;
 use crate::limits::{limit_key, Bucket, PerIp, PerKey};
 use crate::mojang::Mojang;
+use crate::store::devkey;
 use crate::store::Store;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
@@ -31,27 +32,41 @@ pub struct AppState {
     pub hub: Arc<Hub>,
     pub mojang: Mojang,
     pub login_limiter: PerIp,
+    /// Logins per IPv6 /48.
+    pub prefix_limiter: PerIp,
     pub send_limiter: PerKey<relay_protocol::Uuid>,
     pub mojang_gate: MojangGate,
 }
 
 /// Global limit on concurrent and per-second login checks against Mojang.
+///
+/// Half of the rate is reserved for names that have logged in to this relay before: logins
+/// with other names may use only the other half, so made-up logins cannot use up the budget
+/// that returning players need.
 pub struct MojangGate {
     in_flight: Arc<tokio::sync::Semaphore>,
     rate: std::sync::Mutex<Bucket>,
+    newcomers: std::sync::Mutex<Bucket>,
 }
 
 impl MojangGate {
     pub fn new(per_second: u32, in_flight: u32) -> Self {
+        let per_second = per_second.max(2);
+        let half = per_second / 2;
         Self {
             in_flight: Arc::new(tokio::sync::Semaphore::new(in_flight.max(1) as usize)),
-            rate: std::sync::Mutex::new(Bucket::new(per_second.max(1), per_second.max(1) as f64)),
+            rate: std::sync::Mutex::new(Bucket::new(per_second, per_second as f64)),
+            newcomers: std::sync::Mutex::new(Bucket::new(half, half as f64)),
         }
     }
 
-    /// A permit to make one Mojang call, or None if the relay is at its limit.
-    pub fn enter(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    /// A permit to make one Mojang call, or None if the relay is at its limit. `known`: the
+    /// name has logged in here before.
+    pub fn enter(&self, known: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let permit = self.in_flight.clone().try_acquire_owned().ok()?;
+        if !known && !self.newcomers.lock().expect("lock").take() {
+            return None;
+        }
         self.rate.lock().expect("lock").take().then_some(permit)
     }
 }
@@ -70,6 +85,7 @@ pub fn build_state(config: Config) -> Result<Arc<AppState>, store::StoreError> {
     let store = Arc::new(Store::open(&config.data_dir.join("relay.redb"))?);
     let mojang = Mojang::new(&config.mojang.session_url, &config.mojang.services_url);
     let login_limiter = PerIp::per_minute(config.limits.logins_per_ip_per_minute);
+    let prefix_limiter = PerIp::per_minute(config.limits.logins_per_prefix_per_minute);
     let send_limiter = PerKey::per_minute(config.limits.sends_per_account_per_minute);
     let mojang_gate = MojangGate::new(
         config.limits.mojang_checks_per_second,
@@ -81,6 +97,7 @@ pub fn build_state(config: Config) -> Result<Arc<AppState>, store::StoreError> {
         hub: Hub::new(),
         mojang,
         login_limiter,
+        prefix_limiter,
         send_limiter,
         mojang_gate,
     }))
@@ -103,15 +120,28 @@ pub fn spawn_background(state: &Arc<AppState>) {
         loop {
             tick.tick().await;
             st.login_limiter.cleanup();
+            st.prefix_limiter.cleanup();
             st.send_limiter.cleanup();
             let (msg_ttl, dev_ttl) = ttls(&st.config);
             let store = st.store.clone();
-            match tokio::task::spawn_blocking(move || store.sweep(now_ms(), msg_ttl, dev_ttl)).await
-            {
-                Ok(Ok((m, d))) if m + d > 0 => {
-                    tracing::info!("expired {m} queued messages and {d} devices")
+            // A device that stays connected for weeks is in use: mark it as seen before
+            // expiring anything, or it would be deleted while still shown as online.
+            let online = st.hub.online_devices();
+            let swept = tokio::task::spawn_blocking(move || {
+                let now = now_ms();
+                store.touch(&online, now)?;
+                store.sweep(now, msg_ttl, dev_ttl)
+            })
+            .await;
+            match swept {
+                Ok(Ok((m, dead))) => {
+                    for (uuid, device) in &dead {
+                        st.hub.kick_device(&devkey(uuid, device));
+                    }
+                    if m + dead.len() > 0 {
+                        tracing::info!("expired {m} queued messages and {} devices", dead.len())
+                    }
                 }
-                Ok(Ok(_)) => {}
                 Ok(Err(e)) => tracing::error!("sweep failed: {e}"),
                 Err(e) => tracing::error!("sweep task: {e}"),
             }
@@ -204,14 +234,20 @@ async fn ws_upgrade(
     }
     // Limits apply per IPv4 address or per IPv6 /64.
     let ip = limit_key(client_ip(peer, &headers, st.config.client_ip_header));
-    if !st.hub.ip_acquire(ip, st.config.limits.connections_per_ip) {
+    let limits = &st.config.limits;
+    let Some(slot) = st
+        .hub
+        .ip_acquire(ip, limits.connections_per_ip, limits.max_connections)
+    else {
         return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
-    }
+    };
+    // The slot lives inside the connection's future. If the handshake never completes, the
+    // connection is reset, or the handler panics, the future is dropped and the slot with it.
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            conn::run(socket, st.clone(), ip).await;
-            st.hub.ip_release(ip);
+            let _slot = slot;
+            conn::run(socket, st, ip).await;
         })
 }
 

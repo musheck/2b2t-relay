@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 const KEEP_MS: i64 = 8 * 86_400_000;
 /// Upper bound on remembered ids; beyond it the oldest are dropped and `floor` rises.
 const MAX_ENTRIES: usize = 20_000;
+/// When the history is lost, messages up to this much older than "now" are still accepted, so a
+/// sender whose clock is slightly behind is not refused.
+const LOST_HISTORY_SLACK_MS: i64 = 2 * 60_000;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct SeenCache {
@@ -28,11 +31,34 @@ pub enum Insert {
 }
 
 impl SeenCache {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// Loads the history. If it is missing or damaged for a device that existed before, old
+    /// messages could be replays we no longer recognise: everything sent before now (with a
+    /// little room for clock differences) is then refused. Returns a note for the user too.
+    pub fn load(path: &Path, new_device: bool, now: i64) -> (Self, Option<String>) {
+        let problem = match std::fs::read(path) {
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(c) => return (c, None),
+                Err(_) => "is damaged",
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if new_device {
+                    return (Self::default(), None);
+                }
+                "is missing"
+            }
+            Err(_) => "could not be read",
+        };
+        let cache = Self {
+            ids: HashMap::new(),
+            floor: now - LOST_HISTORY_SLACK_MS,
+        };
+        (
+            cache,
+            Some(format!(
+                "{} {problem}; messages sent before now are refused, because they could be replays",
+                path.display()
+            )),
+        )
     }
 
     pub fn to_json(&self) -> Vec<u8> {
@@ -90,5 +116,28 @@ mod tests {
         assert!(c.ids.len() <= MAX_ENTRIES);
         assert!(c.floor >= 1_000);
         assert_eq!(c.insert(&[2; 16], 500, 2_000), Insert::TooOld);
+    }
+
+    #[test]
+    fn lost_history_refuses_old_messages() {
+        let dir = std::env::temp_dir().join(format!("relay-seen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seen.json");
+        let now = 10_000_000;
+        // A brand-new device has nothing to replay.
+        let (mut c, note) = SeenCache::load(&path, true, now);
+        assert!(note.is_none());
+        assert_eq!(c.insert(&[1; 16], 5, now), Insert::New);
+        // An existing device without history, or with a damaged one, fails closed.
+        for damaged in [false, true] {
+            if damaged {
+                std::fs::write(&path, b"{ not json").unwrap();
+            }
+            let (mut c, note) = SeenCache::load(&path, false, now);
+            assert!(note.is_some());
+            assert_eq!(c.insert(&[1; 16], now - 3_600_000, now), Insert::TooOld);
+            assert_eq!(c.insert(&[2; 16], now + 1, now), Insert::New);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

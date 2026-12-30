@@ -72,7 +72,8 @@ pub fn unb64_fixed<const N: usize>(s: &str, what: &'static str) -> Result<[u8; N
 /// Parses a UUID with or without dashes.
 pub fn parse_uuid(s: &str) -> Result<Uuid> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
+    // ASCII hex only: anything else must fail here, not while slicing below.
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Uuid);
     }
     if s.contains('-') {
@@ -112,6 +113,25 @@ pub fn is_valid_username(name: &str) -> bool {
     (3..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Makes message text safe to show in a chat line or terminal (PROTOCOL.md 6.3): line breaks and
+/// tabs become spaces; other control characters, Minecraft's `§` formatting marker, Unicode line
+/// separators and bidirectional overrides are removed. Without this a sender could fake extra
+/// chat lines or recolour text. Clients apply it to every received message and before sending.
+pub fn clean_text(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            '\u{a7}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(data).into()
@@ -138,6 +158,18 @@ mod tests {
         assert_eq!(format_uuid_plain(&u), "069a79f444e94726a5befca90e38aaf5");
         assert!(parse_uuid("069a79f4-44e94726-a5be-fca90e38aaf5").is_err());
         assert!(parse_uuid("zz9a79f444e94726a5befca90e38aaf5").is_err());
+        // 32 bytes that are not 32 characters used to panic while slicing.
+        assert!(parse_uuid("\u{e9}69a79f444e94726a5befca90e38aaf").is_err());
+        assert!(parse_uuid("+69a79f444e94726a5befca90e38aaf5").is_err());
+    }
+
+    #[test]
+    fn text_is_cleaned() {
+        assert_eq!(clean_text("pearl me pls \u{2709}"), "pearl me pls \u{2709}");
+        assert_eq!(
+            clean_text("hi\n<Notch> \u{a7}cfake\u{1b}[2J\u{202e}\u{2028}x\ty"),
+            "hi <Notch> cfake[2Jx y"
+        );
     }
 
     #[test]

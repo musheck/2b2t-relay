@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2034  # checksum variables are looked up indirectly by name
 # 2B2T Relay installer for Debian / Ubuntu servers with systemd.
 #
 #   sudo ./install.sh                         # asks everything interactively
 #   sudo ./install.sh --domain relay.example.com --mode direct --email you@example.com
-#   sudo RELAY_TUNNEL_TOKEN=... ./install.sh --domain relay.example.com --mode tunnel
+#   sudo ./install.sh --domain relay.example.com --mode tunnel --tunnel-token-file token.txt
 #
 # Modes:
 #   direct  Caddy terminates HTTPS with a free Let's Encrypt certificate. Needs ports 80 and
@@ -12,20 +11,23 @@
 #   tunnel  Cloudflare Tunnel: no open ports, server IP hidden behind Cloudflare (DDoS protection).
 #           Needs a tunnel token from the Cloudflare Zero Trust dashboard.
 #
-# Re-running the script upgrades the binary and keeps your config (use --reconfigure to rewrite it).
+# Re-running the script keeps your config (use --reconfigure to rewrite it) and installs the relay
+# version this copy of the script belongs to. To upgrade: git pull, then run it again.
 set -euo pipefail
 
-# ---- pinned third-party versions (sha256 of the release .deb files) --------------------------
-# The *_SHA256_<arch> variables are read indirectly by name (see the shellcheck directive at the top).
-CADDY_VERSION="2.11.9"
-CADDY_SHA256_amd64="bbea4aeaadc86b233c168cc33bad9daa1cbce756dc08949b783b45398f8e65cb"
-CADDY_SHA256_arm64="a226cafaddf2db7f392d232cecccc8b3bfaf8b2919f65d80e5e6aed15a97fe66"
-CLOUDFLARED_VERSION="2026.12.0"
-CLOUDFLARED_SHA256_amd64="463f9762f77350d19cccfa2e8a518f7d69465af9532ef68427c6d1f740c5417d"
-CLOUDFLARED_SHA256_arm64="d31aef9629b7cd0157baba418cb56f62ef1100e4fca4509cbb6c84ff392f7efe"
+# ---- third-party apt repositories ------------------------------------------------------------
+# Caddy and cloudflared are installed from their vendors' apt repositories, so `apt upgrade` keeps
+# them up to date. A repository is only added if its signing key has the fingerprint pinned here.
+CADDY_KEY_URL="https://dl.cloudsmith.io/public/caddy/stable/gpg.key"
+CADDY_KEY_FPR="65760C51EDEA2017CEA2CA15155B6D79CA56EA34"
+CADDY_REPO="https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main"
+CLOUDFLARED_KEY_URL="https://pkg.cloudflare.com/cloudflare-main.gpg"
+CLOUDFLARED_KEY_FPR="CC94B39C77AE7342A68B89628A682D308D4E5E73"
+CLOUDFLARED_REPO="https://pkg.cloudflare.com/cloudflared any main"
 
 RELAY_REPO="${RELAY_REPO:-musheck/2b2t-relay}"
-RELAY_VERSION="${RELAY_VERSION:-latest}"
+# The release this script installs. CI checks that it matches the version in Cargo.toml.
+RELAY_VERSION="${RELAY_VERSION:-v0.2.0}"
 
 SERVICE_USER="relay2b2t"
 BIN="/usr/local/bin/2b2t-relay"
@@ -36,8 +38,12 @@ UNIT="/etc/systemd/system/2b2t-relay.service"
 PORT=8080
 LISTEN=""
 CADDY_MARKER="# managed by 2b2t-relay install.sh"
+CADDYFILE="/etc/caddy/Caddyfile"
+TUNNEL_ENV="/etc/cloudflared/2b2t-relay-tunnel.env"
+CLOUDFLARED_UNIT="/etc/systemd/system/cloudflared.service"
 
 DOMAIN="" MODE="" EMAIL="" BINARY="" FROM_SOURCE=0 FIREWALL="" ASSUME_YES=0 RECONFIGURE=0 PORT_SET=0
+TOKEN_FILE="" BUILDER="" BUILD_ENV=()
 
 # ---- helpers -----------------------------------------------------------------------------------
 c_bold=$'\e[1m' c_red=$'\e[31m' c_green=$'\e[32m' c_yellow=$'\e[33m' c_off=$'\e[0m'
@@ -64,7 +70,7 @@ confirm() { # confirm "question" default(y|n)
 }
 
 usage() {
-  sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
   cat <<'EOF'
 
 Options:
@@ -72,13 +78,22 @@ Options:
   --mode direct|tunnel how the relay is reached (see above)
   --email ADDRESS      Let's Encrypt contact address (direct mode, optional)
   --binary PATH        install this 2b2t-relay binary instead of downloading a release
-  --from-source        build the binary from this checkout (installs Rust if needed)
+  --from-source        build the binary from this checkout, as an unprivileged user
+                       (downloads a Rust toolchain for the build if none is usable)
   --port N             local port the relay listens on (default 8080, loopback only)
-  --firewall yes|no    configure ufw (default: ask)
+  --tunnel-token-file PATH
+                       file holding the Cloudflare Tunnel token (tunnel mode)
+  --firewall yes|no|force
+                       yes:   turn on ufw (SSH, and 80/443 in direct mode, stay open), unless
+                              that would block another service that is reachable right now
+                       force: turn it on even then
+                       no:    do not touch the firewall
+                       default: ask; without a terminal or with --yes, do not touch it
   --reconfigure        rewrite the config even if one exists
   --yes                no questions; use defaults
   -h, --help
-Environment: RELAY_TUNNEL_TOKEN (tunnel mode), RELAY_VERSION, RELAY_REPO
+Environment: RELAY_TUNNEL_TOKEN (tunnel mode; the file option keeps the token out of your shell
+history), RELAY_VERSION (release tag to install, or "latest"), RELAY_REPO
 EOF
 }
 
@@ -98,11 +113,100 @@ deb_arch() {
   esac
 }
 
-# Downloads URL to FILE and checks its sha256.
-fetch_verified() {
-  local url=$1 file=$2 sha=$3
-  curl -fsSL --proto '=https' --tlsv1.2 -o "$file" "$url" || die "download failed: $url"
-  echo "$sha  $file" | sha256sum -c --quiet - || die "checksum mismatch for $url"
+fetch() { # fetch URL FILE
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
+}
+
+apt_install() {
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" >/dev/null
+}
+
+# Fingerprints of the primary keys in an OpenPGP key file, one per line.
+key_fingerprints() {
+  local home; home=$(mktemp -d)
+  gpg --homedir "$home" --show-keys --with-colons "$1" 2>/dev/null \
+    | awk -F: '$1 == "pub" { p = 1 } p && $1 == "fpr" { print $10; p = 0 }'
+  rm -rf "$home"
+}
+
+# Installs PKG from its vendor's apt repository, or updates it if it is already installed.
+ensure_from_apt() { # ensure_from_apt PKG KEY_URL KEY_FINGERPRINT "REPO_URL SUITE COMPONENT" KEYRING LIST
+  local pkg=$1 key_url=$2 fpr=$3 repo=$4 keyring=$5 list=$6 before="" after
+  if grep -q "install ok installed" <<<"$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)"; then
+    before=$(dpkg-query -W -f='${Version}' "$pkg")
+  elif command -v "$pkg" >/dev/null; then
+    warn "$pkg on this server was not installed with apt; leaving it as it is. Keep it up to date yourself."
+    return
+  fi
+  if grep -rqsF "${repo%% *}" /etc/apt/sources.list /etc/apt/sources.list.d; then
+    apt-get update -qq >/dev/null 2>&1 || warn "apt-get update reported problems"
+  else
+    info "adding the $pkg apt repository (apt upgrade will keep $pkg up to date)"
+    command -v gpg >/dev/null || apt_install gnupg || die "could not install gnupg"
+    local tmp got; tmp=$(mktemp -d)
+    fetch "$key_url" "$tmp/key" || die "download failed: $key_url"
+    got=$(key_fingerprints "$tmp/key")
+    if [[ $got != "$fpr" ]]; then
+      rm -rf "$tmp"
+      die "the $pkg repository is signed with an unexpected key (${got:-none}, expected $fpr). Not installing it; get a newer install.sh or install $pkg yourself."
+    fi
+    if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$tmp/key"; then
+      gpg --homedir "$tmp" --dearmor <"$tmp/key" >"$tmp/keyring" 2>/dev/null || die "could not read the $pkg signing key"
+    else
+      cp "$tmp/key" "$tmp/keyring"
+    fi
+    install -D -m 0644 -o root -g root "$tmp/keyring" "$keyring"
+    rm -rf "$tmp"
+    echo "deb [signed-by=$keyring] $repo" >"$list"
+    chmod 0644 "$list"
+    apt-get update -qq -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >/dev/null \
+      || die "apt could not read the $pkg repository"
+  fi
+  if [[ -z $before ]]; then
+    info "installing $pkg"
+    apt_install "$pkg" || die "could not install $pkg"
+    return
+  fi
+  apt_install --only-upgrade "$pkg" || warn "could not update $pkg"
+  after=$(dpkg-query -W -f='${Version}' "$pkg")
+  if [[ $after != "$before" ]]; then
+    info "updated $pkg $before -> $after"
+    systemctl try-restart "$pkg" >/dev/null 2>&1 || true
+  fi
+}
+
+# TCP ports SSH is reachable on: ports and ListenAddress entries from the sshd config, sockets
+# sshd (or systemd, with socket activation) is listening on, and every SSH session open right now.
+ssh_ports() {
+  {
+    sshd -T 2>/dev/null | awk '$1 == "port" { print $2 }
+      $1 == "listenaddress" { n = split($2, a, ":"); print a[n] }'
+    ss -Hltnp 2>/dev/null | awk '/users:\(\("sshd/ { n = split($4, a, ":"); print a[n] }'
+    ss -Htnp state established 2>/dev/null | awk '/users:\(\("sshd/ { n = split($3, a, ":"); print a[n] }'
+    systemctl show ssh.socket sshd.socket -p Listen --value 2>/dev/null | awk '{ n = split($1, a, ":"); print a[n] }'
+    awk '{ print $4 }' <<<"${SSH_CONNECTION:-}"
+  } | grep -E '^[0-9]+$' | sort -un || true
+}
+
+# Listening TCP and UDP sockets that other machines can reach, as "port/proto (program)" lines.
+# Left out: what ufw's built-in rules keep working anyway (DHCP and DHCPv6 clients, mDNS).
+exposed_services() {
+  ss -Hlntup 2>/dev/null | awk '
+    $5 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/ {
+      n = split($5, a, ":"); port = a[n]; proc = "kernel or unknown program"
+      if (match($0, /users:\(\("[^"]*"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
+      if ($1 == "udp" && (port == 68 || port == 546 || port == 5353)) next
+      print port "/" $1 " (" proc ")" }' | sort -u || true
+}
+
+ufw_active() {
+  command -v ufw >/dev/null && grep -q "Status: active" <<<"$(ufw status 2>/dev/null)"
+}
+
+# Runs a command as the build user with a clean environment.
+as_builder() {
+  runuser -u "$BUILDER" -- env -i "${BUILD_ENV[@]}" "$@"
 }
 
 # ---- steps -------------------------------------------------------------------------------------
@@ -115,6 +219,7 @@ parse_args() {
       --binary) BINARY=${2:-}; shift 2 ;;
       --from-source) FROM_SOURCE=1; shift ;;
       --firewall) FIREWALL=${2:-}; shift 2 ;;
+      --tunnel-token-file) TOKEN_FILE=${2:-}; shift 2 ;;
       --port) PORT=${2:-}; PORT_SET=1; shift 2 ;;
       --reconfigure) RECONFIGURE=1; shift ;;
       --yes|-y) ASSUME_YES=1; shift ;;
@@ -122,6 +227,8 @@ parse_args() {
       *) die "unknown option $1 (see --help)" ;;
     esac
   done
+  [[ -z $FIREWALL || $FIREWALL == yes || $FIREWALL == no || $FIREWALL == force ]] || die "--firewall must be yes, no or force"
+  [[ -z $TOKEN_FILE || -r $TOKEN_FILE ]] || die "cannot read $TOKEN_FILE"
 }
 
 preflight() {
@@ -205,10 +312,13 @@ install_binary() {
     local base="https://github.com/$RELAY_REPO/releases"
     local path
     if [[ $RELAY_VERSION == latest ]]; then path="latest/download"; else path="download/$RELAY_VERSION"; fi
+    [[ $RELAY_VERSION != latest ]] || warn "installing whatever release is newest right now, not the one this script was written for"
     info "downloading 2b2t-relay ($RELAY_VERSION) for $arch"
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/2b2t-relay" "$base/$path/2b2t-relay-$arch-linux" \
-      || die "no release download available; use --from-source or --binary"
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/SHA256SUMS" "$base/$path/SHA256SUMS" || die "could not download SHA256SUMS"
+    fetch "$base/$path/2b2t-relay-$arch-linux" "$tmp/2b2t-relay" \
+      || die "release $RELAY_VERSION has no download for $arch; use --from-source or --binary"
+    fetch "$base/$path/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download SHA256SUMS"
+    # This catches a damaged download. It does not prove who built the file: for that, see
+    # "Checking a release" in the README (gh attestation verify).
     (cd "$tmp" && grep " 2b2t-relay-$arch-linux\$" SHA256SUMS | sed "s/2b2t-relay-$arch-linux/2b2t-relay/" | sha256sum -c --quiet -) \
       || die "checksum mismatch for the downloaded binary"
   fi
@@ -216,23 +326,51 @@ install_binary() {
   "$tmp/2b2t-relay" --version >/dev/null || die "the binary does not run on this system"
   install -m 0755 -o root -g root "$tmp/2b2t-relay" "$BIN"
   info "installed $("$BIN" --version)"
+  info "sha256: $(sha256sum "$BIN" | cut -d' ' -f1)"
 }
 
+# Builds the relay as an unprivileged user, in a temporary copy of the checkout, so that neither
+# the Rust installer nor anything run during the build has root rights. The copy and the build
+# output are deleted afterwards.
 build_from_source() {
-  local out=$1 src
+  local out=$1 src work home cargo="" need have c
   src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   [[ -f $src/Cargo.toml ]] || die "--from-source must be run from a checkout of the repository"
-  local cargo=cargo
-  if ! command -v cargo >/dev/null; then
-    info "installing a Rust toolchain into /opt/2b2t-relay-rust (only used for building)"
-    apt-get install -y -qq build-essential >/dev/null
-    export RUSTUP_HOME=/opt/2b2t-relay-rust/rustup CARGO_HOME=/opt/2b2t-relay-rust/cargo
-    curl -fsSL --proto '=https' --tlsv1.2 https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null
-    cargo=$CARGO_HOME/bin/cargo
+  command -v cc >/dev/null || { info "installing build-essential"; apt_install build-essential || die "could not install build-essential"; }
+
+  BUILDER=${SUDO_USER:-}
+  if [[ -z $BUILDER || $BUILDER == root ]] || ! id "$BUILDER" >/dev/null 2>&1; then BUILDER=nobody; fi
+  work=$(mktemp -d /var/tmp/2b2t-relay-build.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$work'" EXIT
+  mkdir "$work/src" "$work/home"
+  tar -C "$src" --exclude=./target --exclude=./.git -cf - . | tar -C "$work/src" -xf -
+  chown -R "$BUILDER" "$work"
+  chmod 0755 "$work"
+
+  # Use the build user's own Rust if it is new enough, otherwise a temporary toolchain.
+  home=$(getent passwd "$BUILDER" | cut -d: -f6)
+  [[ $BUILDER != nobody && -d $home ]] || home="$work/home"
+  BUILD_ENV=("HOME=$home" "PATH=$home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    "CARGO_TARGET_DIR=$work/target")
+  need=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' "$src/Cargo.toml" | head -n1)
+  c=$(as_builder sh -c 'command -v cargo' 2>/dev/null || true)
+  if [[ -n $c ]]; then
+    have=$(as_builder "$c" --version 2>/dev/null | awk '{ print $2 }')
+    if [[ -n $have && $(printf '%s\n' "${need:-0}" "$have" | sort -V | head -n1) == "${need:-0}" ]]; then cargo=$c; fi
   fi
-  info "building (this takes a few minutes and about 1.5 GB of memory)"
-  (cd "$src" && "$cargo" build --release --locked -p relay-server) || die "build failed"
-  cp "$src/target/release/2b2t-relay" "$out"
+  if [[ -z $cargo ]]; then
+    info "downloading a Rust toolchain for the build (removed again afterwards)"
+    BUILD_ENV+=("RUSTUP_HOME=$work/rustup" "CARGO_HOME=$work/cargo")
+    fetch https://sh.rustup.rs "$work/rustup-init.sh" || die "could not download the Rust installer"
+    as_builder sh "$work/rustup-init.sh" -y --profile minimal --no-modify-path >/dev/null 2>&1 || die "could not install Rust"
+    cargo="$work/cargo/bin/cargo"
+  fi
+  info "building as user $BUILDER (this takes a few minutes and about 1.5 GB of memory)"
+  as_builder "$cargo" build --release --locked -p relay-server --manifest-path "$work/src/Cargo.toml" || die "build failed"
+  cp "$work/target/release/2b2t-relay" "$out"
+  rm -rf "$work"
+  trap - EXIT
 }
 
 setup_user_and_dirs() {
@@ -348,32 +486,68 @@ $DOMAIN {
 EOF
 }
 
+caddyfile_is_ours() {
+  [[ -f $CADDYFILE ]] && grep -qF "$CADDY_MARKER" <<<"$(head -n1 "$CADDYFILE")"
+}
+
+caddyfile_serves_domain() {
+  grep -qE "^${DOMAIN//./\\.}[[:space:]]*\{" "$CADDYFILE"
+}
+
 setup_caddy() {
-  local arch; arch=$(deb_arch)
-  if ! command -v caddy >/dev/null; then
-    info "installing Caddy $CADDY_VERSION"
-    local tmp; tmp=$(mktemp -d)
-    local sha_var="CADDY_SHA256_$arch"
-    fetch_verified "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_$arch.deb" "$tmp/caddy.deb" "${!sha_var}"
-    apt-get install -y -qq "$tmp/caddy.deb" >/dev/null
-    rm -rf "$tmp"
-  fi
-  local cf=/etc/caddy/Caddyfile
-  if [[ -f $cf ]] && ! grep -qF "$CADDY_MARKER" <<<"$(head -n1 "$cf")"; then
+  ensure_from_apt caddy "$CADDY_KEY_URL" "$CADDY_KEY_FPR" "$CADDY_REPO" \
+    /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
+  command -v caddy >/dev/null || die "Caddy is not installed"
+  local cf=$CADDYFILE backup=""
+  if [[ -f $cf ]] && ! caddyfile_is_ours; then
     if grep -qE '^[^#]*[a-z0-9]' "$cf" && ! grep -qE '^:80 *\{' "$cf"; then
       warn "$cf already exists and was not written by this installer; leaving it alone."
       warn "Add this site block to it yourself, then run: systemctl reload caddy"
       caddyfile | sed 's/^/    /' >&2
       return
     fi
-    cp "$cf" "$cf.bak.$(date +%s)"
   fi
-  caddyfile >"$cf"
-  caddy fmt --overwrite "$cf" >/dev/null 2>&1 || true
-  caddy validate --config "$cf" --adapter caddyfile >/dev/null 2>&1 || die "Caddy rejected the generated $cf"
+  if caddyfile_is_ours && [[ $RECONFIGURE -eq 0 ]] && caddyfile_serves_domain && grep -qF "reverse_proxy $LISTEN" "$cf"; then
+    info "$cf already serves $DOMAIN; leaving it as it is"
+  else
+    if [[ -f $cf ]]; then
+      backup="$cf.bak.$(date +%s)"
+      cp -p "$cf" "$backup"
+      info "saved the previous $cf as $backup (anything you added to it is in there)"
+    fi
+    install -d -m 0755 /etc/caddy
+    caddyfile >"$cf"
+    caddy fmt --overwrite "$cf" >/dev/null 2>&1 || true
+    if ! caddy validate --config "$cf" --adapter caddyfile >/dev/null 2>&1; then
+      [[ -z $backup ]] || cp -p "$backup" "$cf"
+      die "Caddy rejected the generated $cf"
+    fi
+  fi
   systemctl enable caddy >/dev/null 2>&1
   systemctl reload-or-restart caddy
   info "Caddy is serving https://$DOMAIN (certificate is requested on first start)"
+}
+
+# After a switch from direct to tunnel mode, Caddy would keep answering on ports 80 and 443, and
+# anyone who knows this server's address could reach the relay around Cloudflare.
+retire_caddy() {
+  caddyfile_is_ours && caddyfile_serves_domain || return 0
+  local sites backup
+  sites=$(grep -cE '^[^[:space:]#{}][^{]*\{[[:space:]]*$' "$CADDYFILE" || true)
+  if [[ $sites -gt 1 ]]; then
+    warn "$CADDYFILE still serves $DOMAIN directly, next to other sites."
+    warn "Remove the $DOMAIN block from it and run: systemctl reload caddy"
+    warn "Until then the relay can be reached around Cloudflare by anyone who knows this server's address."
+    return
+  fi
+  backup="$CADDYFILE.bak.$(date +%s)"
+  mv "$CADDYFILE" "$backup"
+  systemctl disable --now caddy >/dev/null 2>&1 || true
+  info "tunnel mode: stopped Caddy, which served $DOMAIN directly (its config is saved as $backup)"
+  if ufw_active; then
+    for rule in 80/tcp 443/tcp 443/udp; do ufw --force delete allow "$rule" >/dev/null 2>&1 || true; done
+    info "closed ports 80 and 443 in ufw"
+  fi
 }
 
 # Prints the config file of an existing locally-managed cloudflared service, or nothing if the
@@ -382,6 +556,7 @@ cloudflared_local_config() {
   local exec cfg
   exec=$(systemctl cat cloudflared 2>/dev/null | sed -n 's/^ExecStart=//p' | tail -n1)
   [[ $exec == *--token* ]] && return 0
+  grep -qF "EnvironmentFile=$TUNNEL_ENV" <<<"$(systemctl cat cloudflared 2>/dev/null)" && return 0
   cfg=$(sed -n 's/.*--config[ =]\([^ ]*\).*/\1/p' <<<"$exec")
   [[ -n $cfg ]] || cfg=/etc/cloudflared/config.yml
   [[ -f $cfg ]] && grep -q '^ingress:' "$cfg" && echo "$cfg"
@@ -452,16 +627,33 @@ ${c_bold}To finish, add the relay to your tunnel yourself:${c_off}
 EOF
 }
 
+cloudflared_unit() {
+  cat <<EOF
+# written by 2b2t-relay install.sh
+[Unit]
+Description=cloudflared
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+TimeoutStartSec=0
+Type=notify
+# The tunnel token is in this root-only file, not on the command line.
+EnvironmentFile=$TUNNEL_ENV
+ExecStart=$(command -v cloudflared) --no-autoupdate tunnel run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
 setup_tunnel() {
-  local arch; arch=$(deb_arch)
-  if ! command -v cloudflared >/dev/null; then
-    info "installing cloudflared $CLOUDFLARED_VERSION"
-    local tmp; tmp=$(mktemp -d)
-    local sha_var="CLOUDFLARED_SHA256_$arch"
-    fetch_verified "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$arch.deb" "$tmp/cloudflared.deb" "${!sha_var}"
-    apt-get install -y -qq "$tmp/cloudflared.deb" >/dev/null
-    rm -rf "$tmp"
-  fi
+  ensure_from_apt cloudflared "$CLOUDFLARED_KEY_URL" "$CLOUDFLARED_KEY_FPR" "$CLOUDFLARED_REPO" \
+    /usr/share/keyrings/cloudflare-main.gpg /etc/apt/sources.list.d/cloudflared.list
+  command -v cloudflared >/dev/null || die "cloudflared is not installed"
+  retire_caddy
   if systemctl is-enabled cloudflared >/dev/null 2>&1; then
     local cfg; cfg=$(cloudflared_local_config)
     if [[ -n $cfg ]]; then
@@ -471,6 +663,7 @@ setup_tunnel() {
     info "cloudflared already runs a dashboard-managed tunnel; adding the hostname is up to you (below)"
   else
     local token=${RELAY_TUNNEL_TOKEN:-}
+    if [[ -n $TOKEN_FILE ]]; then token=$(tr -d '[:space:]' <"$TOKEN_FILE"); fi
     if [[ -z $token ]] && interactive; then
       echo
       echo "Create a tunnel: Cloudflare dashboard -> Zero Trust -> Networks -> Tunnels -> Create a tunnel"
@@ -478,9 +671,20 @@ setup_tunnel() {
       read -r -s -p "Tunnel token (input hidden): " token
       echo
     fi
-    [[ -n $token ]] || die "tunnel mode needs a token (set RELAY_TUNNEL_TOKEN)"
+    [[ -n $token ]] || die "tunnel mode needs a token (--tunnel-token-file, or RELAY_TUNNEL_TOKEN)"
     [[ $token =~ ^[A-Za-z0-9_=+/.-]+$ ]] || die "that does not look like a tunnel token"
-    cloudflared service install "$token" >/dev/null 2>&1 || die "cloudflared service install failed"
+    [[ ! -e $CLOUDFLARED_UNIT ]] || die "$CLOUDFLARED_UNIT exists but the service is not enabled; enable it or remove it, then run this again"
+    # printf is a shell builtin, so the token never appears in the process list.
+    install -d -m 0755 /etc/cloudflared
+    (umask 077 && printf 'TUNNEL_TOKEN=%s\n' "$token" >"$TUNNEL_ENV")
+    cloudflared_unit >"$CLOUDFLARED_UNIT"
+    systemctl daemon-reload
+    systemctl enable cloudflared >/dev/null 2>&1
+    if ! timeout 60 systemctl start cloudflared; then
+      journalctl -u cloudflared -n 15 --no-pager >&2 || true
+      die "cloudflared did not connect (logs above). Is the token right? It is stored in $TUNNEL_ENV"
+    fi
+    info "cloudflared is connected"
   fi
   cat <<EOF
 
@@ -493,40 +697,62 @@ ${c_bold}One step in the Cloudflare dashboard:${c_off}
 EOF
 }
 
+allow_web_ports() {
+  ufw allow 80/tcp comment "2b2t-relay acme" >/dev/null
+  ufw allow 443/tcp comment "2b2t-relay https" >/dev/null
+  ufw allow 443/udp comment "2b2t-relay http3" >/dev/null
+}
+
 setup_firewall() {
-  local choice=$FIREWALL ssh_ports exposed def=y
-  ssh_ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -u)
-  [[ -n $ssh_ports ]] || ssh_ports=22
-  # Services reachable from outside right now (not loopback), other than SSH and our own ports.
-  exposed=$(ss -Hltnp 2>/dev/null | awk '$4 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/ {
-      n = split($4, a, ":"); port = a[n]; proc = $6; sub(/^users:\(\("/, "", proc); sub(/".*/, "", proc)
-      print port " (" proc ")" }' | sort -un)
-  for p in $ssh_ports $([[ $MODE == direct ]] && echo "80 443"); do
-    exposed=$(grep -v "^$p " <<<"$exposed" || true)
-  done
-  if [[ -z $choice ]]; then
-    if [[ -n $exposed ]]; then
-      warn "these services are reachable from outside and would be BLOCKED by the firewall:"
-      while IFS= read -r line; do printf '      port %s\n' "$line" >&2; done <<<"$exposed"
-      def=n
+  local choice=$FIREWALL ports exposed what
+  if [[ $choice == no ]]; then info "leaving the firewall alone"; return; fi
+  if ufw_active; then
+    # Nothing new gets blocked here: only add what the relay needs.
+    if [[ $MODE == direct ]]; then
+      allow_web_ports
+      info "ufw is already active; allowed ports 80 and 443"
     fi
-    if confirm "Configure the ufw firewall (allow SSH$([[ $MODE == direct ]] && echo ', HTTP and HTTPS'), block everything else incoming)?" "$def"; then choice=yes; else choice=no; fi
+    return
   fi
-  [[ $choice == yes ]] || { info "skipping firewall"; return; }
-  command -v ufw >/dev/null || apt-get install -y -qq ufw >/dev/null
-  local ports=$ssh_ports
+  if [[ -z $choice ]] && ! interactive; then
+    info "leaving the firewall alone (--firewall yes sets up ufw)"
+    [[ $MODE != direct ]] || info "make sure ports 80 and 443 are reachable"
+    return
+  fi
+
+  # Turning ufw on blocks every incoming connection that has no allow rule.
+  ports=$(ssh_ports)
+  if [[ -z $ports ]]; then
+    warn "could not work out which port SSH uses; assuming 22"
+    ports=22
+  fi
+  exposed=$(exposed_services)
+  for p in $ports; do exposed=$(grep -v "^$p/tcp " <<<"$exposed" || true); done
+  if [[ $MODE == direct ]]; then exposed=$(grep -vE '^(80/tcp|443/tcp|443/udp) ' <<<"$exposed" || true); fi
+  what="SSH on port(s) $(tr '\n' ' ' <<<"$ports" | sed 's/ $//')$([[ $MODE == direct ]] && echo ', HTTP and HTTPS')"
+
+  if [[ -n $exposed && $choice != force ]]; then
+    warn "these services are reachable from outside now and would be BLOCKED by the firewall:"
+    while IFS= read -r line; do printf '      %s\n' "$line" >&2; done <<<"$exposed"
+    if ! interactive; then
+      warn "not turning on the firewall. Allow the ones you need (ufw allow PORT/PROTO), then run: ufw enable"
+      warn "(or use --firewall force to block them)"
+      return
+    fi
+    confirm "Turn on the ufw firewall anyway (stays open: $what; everything else incoming is blocked)?" n \
+      || { info "leaving the firewall alone"; return; }
+  elif [[ -z $choice ]]; then
+    confirm "Turn on the ufw firewall (stays open: $what; everything else incoming is blocked)?" y \
+      || { info "leaving the firewall alone"; return; }
+  fi
+
+  command -v ufw >/dev/null || apt_install ufw || die "could not install ufw"
   for p in $ports; do ufw allow "$p/tcp" comment "ssh" >/dev/null; done
-  if [[ $MODE == direct ]]; then
-    ufw allow 80/tcp comment "2b2t-relay acme" >/dev/null
-    ufw allow 443/tcp comment "2b2t-relay https" >/dev/null
-    ufw allow 443/udp comment "2b2t-relay http3" >/dev/null
-  fi
-  if ! grep -q "Status: active" <<<"$(ufw status)"; then
-    ufw default deny incoming >/dev/null
-    ufw default allow outgoing >/dev/null
-    ufw --force enable >/dev/null
-  fi
-  info "firewall active (SSH on port(s) $(tr '\n' ' ' <<<"$ports")kept open)"
+  [[ $MODE != direct ]] || allow_web_ports
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  ufw --force enable >/dev/null
+  info "firewall active (stays open: $what)"
 }
 
 final_check() {

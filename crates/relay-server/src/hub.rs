@@ -35,12 +35,25 @@ struct Inner {
     watchers: HashMap<Uuid, HashSet<ConnId>>,
     watching: HashMap<ConnId, Watcher>,
     ip_conns: HashMap<IpAddr, u32>,
+    total_conns: u32,
 }
 
 #[derive(Default)]
 pub struct Hub {
     inner: Mutex<Inner>,
     next_id: std::sync::atomic::AtomicU64,
+}
+
+/// One counted connection. Dropping it frees the slot.
+pub struct IpSlot {
+    hub: Arc<Hub>,
+    ip: IpAddr,
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        self.hub.ip_release(self.ip);
+    }
 }
 
 fn push(tx: &mpsc::Sender<ServerMsg>, kill: &Notify, msg: ServerMsg) {
@@ -62,25 +75,51 @@ impl Hub {
             + 1
     }
 
-    /// Counts a new TCP connection from `ip`. Returns false if the per-IP limit is reached.
-    pub fn ip_acquire(&self, ip: IpAddr, max: u32) -> bool {
+    /// Counts a new connection from `ip`. Returns None if the per-IP or the total limit is
+    /// reached. The slot is given back when the returned guard is dropped, on every path:
+    /// normal close, a connection reset during the handshake, or a panic.
+    pub fn ip_acquire(self: &Arc<Self>, ip: IpAddr, max: u32, max_total: u32) -> Option<IpSlot> {
         let mut g = self.inner.lock().expect("lock");
+        if g.total_conns >= max_total {
+            return None;
+        }
         let n = g.ip_conns.entry(ip).or_insert(0);
         if *n >= max {
-            return false;
+            if *n == 0 {
+                g.ip_conns.remove(&ip);
+            }
+            return None;
         }
         *n += 1;
-        true
+        g.total_conns += 1;
+        Some(IpSlot {
+            hub: self.clone(),
+            ip,
+        })
     }
 
-    pub fn ip_release(&self, ip: IpAddr) {
-        let mut g = self.inner.lock().expect("lock");
+    fn ip_release(&self, ip: IpAddr) {
+        // Runs from a destructor, possibly while unwinding: never panic here.
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.total_conns = g.total_conns.saturating_sub(1);
         if let Some(n) = g.ip_conns.get_mut(&ip) {
-            *n -= 1;
+            *n = n.saturating_sub(1);
             if *n == 0 {
                 g.ip_conns.remove(&ip);
             }
         }
+    }
+
+    /// Connections counted for `ip` right now.
+    pub fn ip_connections(&self, ip: IpAddr) -> u32 {
+        let g = self.inner.lock().expect("lock");
+        g.ip_conns.get(&ip).copied().unwrap_or(0)
+    }
+
+    /// Every device with a live connection.
+    pub fn online_devices(&self) -> Vec<DevKey> {
+        let g = self.inner.lock().expect("lock");
+        g.by_device.keys().copied().collect()
     }
 
     /// Registers an authenticated session. Returns false if the account has too many connections.

@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::hub::{ConnId, SessionHandle};
 use crate::limits::Bucket;
-use crate::store::{devkey, DevKey, QueuedMsg, StoreError};
+use crate::store::{devkey, DevKey, QueueLimits, QueuedMsg, StoreError};
 use crate::{now_ms, ttls, AppState};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -28,11 +28,21 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
 const BUNDLE_CLOCK_SKEW_MS: i64 = 10 * 60 * 1000;
 const OUTBOX: usize = 512;
+/// A client that does not take a frame within this time is disconnected. Without a limit, one
+/// that stops reading keeps its connection (and a revoked device its session) forever.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Queued messages are delivered in pages of this size, the next one once the client has
+/// confirmed half a page, so a full queue is never loaded into memory at once.
+const BACKLOG_PAGE: usize = 100;
 
 struct Session {
     uuid: Uuid,
     username: String,
     device: DeviceId,
+    /// Queue position of the last backlog message sent, while more are waiting.
+    backlog: Option<u64>,
+    /// Messages confirmed since the last backlog page.
+    acked: usize,
 }
 
 /// Outcome of handling one frame.
@@ -90,19 +100,12 @@ pub async fn run(mut socket: WebSocket, st: Arc<AppState>, ip: IpAddr) {
                 last_rx = tokio::time::Instant::now();
                 match frame {
                     Message::Text(text) => {
-                        let replies = match c.handle(text.as_str()).await {
-                            Ok((replies, Flow::Continue)) => replies,
-                            Ok((replies, Flow::Close)) => {
-                                for r in replies { let _ = send(&mut socket, &r).await; }
-                                break;
-                            }
-                            Err(e) => vec![e],
+                        let (replies, flow) = match c.handle(text.as_str()).await {
+                            Ok(done) => done,
+                            Err(e) => (vec![e], Flow::Continue),
                         };
-                        let mut failed = false;
-                        for r in replies {
-                            if send(&mut socket, &r).await.is_err() { failed = true; break; }
-                        }
-                        if failed { break; }
+                        if send_all(&mut socket, &replies, &kill).await.is_err() { break; }
+                        if matches!(flow, Flow::Close) { break; }
                     }
                     Message::Binary(_) => {
                         let _ = send(&mut socket, &err(None, ErrorCode::BadRequest, "text frames only")).await;
@@ -117,7 +120,7 @@ pub async fn run(mut socket: WebSocket, st: Arc<AppState>, ip: IpAddr) {
             }
             _ = ping.tick() => {
                 if last_rx.elapsed() > IDLE_LIMIT { break; }
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                if frame(&mut socket, Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
             _ = &mut auth_deadline, if c.session.is_none() => {
                 let _ = send(&mut socket, &err(None, ErrorCode::AuthFailed, "login timed out")).await;
@@ -129,12 +132,33 @@ pub async fn run(mut socket: WebSocket, st: Arc<AppState>, ip: IpAddr) {
     if c.session.is_some() {
         c.st.hub.unregister(c.id);
     }
-    let _ = socket.send(Message::Close(None)).await;
+    let _ = frame(&mut socket, Message::Close(None)).await;
 }
 
-async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> Result<(), axum::Error> {
+/// Sends one frame, giving up if the client does not take it in time.
+async fn frame(socket: &mut WebSocket, m: Message) -> Result<(), ()> {
+    match tokio::time::timeout(SEND_TIMEOUT, socket.send(m)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> Result<(), ()> {
     let text = serde_json::to_string(msg).expect("serializable");
-    socket.send(Message::Text(text.into())).await
+    frame(socket, Message::Text(text.into())).await
+}
+
+/// Sends several replies, stopping at once when the connection is to be closed (a revoked
+/// device must not keep receiving while a long backlog is written out).
+async fn send_all(socket: &mut WebSocket, msgs: &[ServerMsg], kill: &Notify) -> Result<(), ()> {
+    for m in msgs {
+        tokio::select! {
+            biased;
+            _ = kill.notified() => return Err(()),
+            r = send(socket, m) => r?,
+        }
+    }
+    Ok(())
 }
 
 fn err(rid: Option<String>, code: ErrorCode, msg: &str) -> ServerMsg {
@@ -172,10 +196,7 @@ impl Conn {
             ClientMsg::Auth { .. } => one(err(None, ErrorCode::BadRequest, "already logged in")),
             ClientMsg::Keys { rid, user } => one(self.keys(rid, &user).await),
             ClientMsg::Send { rid, to, id, env } => one(self.send(rid, &to, &id, &env).await),
-            ClientMsg::Ack { ids } => {
-                self.ack(&ids).await?;
-                Ok((vec![], Flow::Continue))
-            }
+            ClientMsg::Ack { ids } => Ok((self.ack(&ids).await?, Flow::Continue)),
             ClientMsg::Watch { users } => Ok((self.watch(&users)?, Flow::Continue)),
         }
     }
@@ -207,6 +228,18 @@ impl Conn {
                 Flow::Close,
             ));
         }
+        if let Some(prefix) = crate::limits::prefix_key(self.ip) {
+            if !self.st.prefix_limiter.take(prefix) {
+                return Ok((
+                    vec![err(
+                        None,
+                        ErrorCode::RateLimited,
+                        "too many logins from this network",
+                    )],
+                    Flow::Close,
+                ));
+            }
+        }
         if !is_valid_username(&username) {
             return fail("invalid username");
         }
@@ -236,7 +269,12 @@ impl Conn {
         self.nonce = random_bytes(); // single use
                                      // Every login attempt costs a request to Mojang; cap them globally so floods cannot get
                                      // this relay rate-limited by Mojang (which would lock everyone out).
-        let Some(_permit) = self.st.mojang_gate.enter() else {
+        let name = username.clone();
+        let known = self
+            .blocking(move |s| s.uuid_for_name(&name))
+            .await
+            .is_ok_and(|u| u.is_some());
+        let Some(_permit) = self.st.mojang_gate.enter(known) else {
             return Ok((
                 vec![err(
                     None,
@@ -338,10 +376,28 @@ impl Conn {
                 Flow::Close,
             ));
         }
+        // A login that revokes this device may have finished between our storing it and our
+        // registering above; its kick would then have found nobody. Check again now that the
+        // connection can be found.
+        match self
+            .blocking(move |s| s.device_exists(&uuid, &device))
+            .await
+        {
+            Ok(true) => {}
+            other => {
+                if let Err(e) = other {
+                    tracing::error!("login check: {e}");
+                }
+                self.st.hub.unregister(self.id);
+                return fail("this device was just removed from the account");
+            }
+        }
         self.session = Some(Session {
             uuid,
             username: profile.name.clone(),
             device,
+            backlog: None,
+            acked: 0,
         });
 
         let mut out = vec![ServerMsg::Ready {
@@ -350,15 +406,29 @@ impl Conn {
             device: b64(&device),
             verified,
         }];
-        let pending = self
-            .blocking(move |s| s.pending(&devkey(&uuid, &device), 1000))
+        out.extend(self.backlog_page(0).await);
+        Ok((out, Flow::Continue))
+    }
+
+    /// The next page of queued messages after queue position `after`. Remembers where to
+    /// continue if the page was full.
+    async fn backlog_page(&mut self, after: u64) -> Vec<ServerMsg> {
+        let Some(s) = self.session.as_ref() else {
+            return vec![];
+        };
+        let dk = devkey(&s.uuid, &s.device);
+        let page = self
+            .blocking(move |s| s.pending(&dk, after, BACKLOG_PAGE))
             .await
             .unwrap_or_else(|e| {
                 tracing::error!("pending: {e}");
                 vec![]
             });
-        out.extend(pending.into_iter().map(queued_to_msg));
-        Ok((out, Flow::Continue))
+        if let Some(s) = self.session.as_mut() {
+            s.acked = 0;
+            s.backlog = (page.len() == BACKLOG_PAGE).then(|| page[page.len() - 1].0);
+        }
+        page.into_iter().map(|(_, m)| queued_to_msg(m)).collect()
     }
 
     async fn resolve(
@@ -486,31 +556,47 @@ impl Conn {
             ts: now,
             env: env_b64.to_string(),
         };
-        let max = self.st.config.limits.queue_per_device as u64;
-        let max_sender = self.st.config.limits.queue_per_sender as u64;
+        let l = &self.st.config.limits;
+        let limits = QueueLimits {
+            per_device: l.queue_per_device as u64,
+            per_sender: l.queue_per_sender as u64,
+            sender_bytes: l.queue_sender_mb as u64 * 1024 * 1024,
+            total_bytes: l.queue_total_mb as u64 * 1024 * 1024,
+        };
         let (q, t, sender) = (queued.clone(), targets.clone(), s.uuid);
         let held = match self
-            .blocking(move |st| st.enqueue(&t, &q, &message_id, &sender, max, max_sender))
+            .blocking(move |st| st.enqueue(&t, &q, &message_id, &sender, limits))
             .await
         {
             Ok(held) => held,
+            Err(StoreError::SenderFull) => {
+                return err(
+                    rid,
+                    ErrorCode::QueueFull,
+                    "you have too many undelivered messages waiting on this relay",
+                )
+            }
+            Err(StoreError::StorageFull) => {
+                tracing::warn!("message storage is full (limits.queue_total_mb); refusing sends");
+                return err(
+                    rid,
+                    ErrorCode::QueueFull,
+                    "the relay's message storage is full, try again later",
+                );
+            }
             Err(e) => {
                 tracing::error!("enqueue: {e}");
                 return err(rid, ErrorCode::Internal, "storage error");
             }
         };
-        // Only fail when none of the recipient's devices could take it. Your own other devices
-        // and the recipient's extra devices being full never blocks a send.
+        // Only fail when none of the recipient's devices took it (they were all removed while
+        // this message was on its way).
         let to_targets: Vec<DevKey> = to_targets
             .into_iter()
             .filter(|d| held.contains(d))
             .collect();
         if to_targets.is_empty() {
-            return err(
-                rid,
-                ErrorCode::QueueFull,
-                "the recipient has too many undelivered messages",
-            );
+            return err(rid, ErrorCode::NotFound, "no active devices");
         }
         let targets = held;
         let msg = queued_to_msg(queued);
@@ -528,7 +614,9 @@ impl Conn {
         }
     }
 
-    async fn ack(&self, ids: &[String]) -> Result<(), ServerMsg> {
+    /// Confirms delivered messages (which deletes them) and returns the next backlog page
+    /// when the client has worked through enough of the previous one.
+    async fn ack(&mut self, ids: &[String]) -> Result<Vec<ServerMsg>, ServerMsg> {
         if ids.len() > 1000 {
             return Err(err(None, ErrorCode::TooLarge, "at most 1000 ids per ack"));
         }
@@ -537,11 +625,22 @@ impl Conn {
             .map(|i| unb64_fixed::<16>(i, "id"))
             .collect::<Result<_, _>>()
             .map_err(|_| err(None, ErrorCode::BadRequest, "invalid id in ack"))?;
-        let session = self.session.as_ref().expect("authenticated");
+        let n = ids.len();
+        let session = self.session.as_mut().expect("authenticated");
+        session.acked += n;
+        let next = session
+            .backlog
+            .filter(|_| session.acked >= BACKLOG_PAGE / 2);
         let dk = devkey(&session.uuid, &session.device);
-        self.blocking(move |s| s.ack(&dk, &ids)).await.map_err(|e| {
-            tracing::error!("ack: {e}");
-            err(None, ErrorCode::Internal, "storage error")
+        self.blocking(move |s| s.ack(&dk, &ids))
+            .await
+            .map_err(|e| {
+                tracing::error!("ack: {e}");
+                err(None, ErrorCode::Internal, "storage error")
+            })?;
+        Ok(match next {
+            Some(after) => self.backlog_page(after).await,
+            None => vec![],
         })
     }
 

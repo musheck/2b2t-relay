@@ -1,8 +1,9 @@
 # 2B2T Relay protocol, version 1
 
-Status: draft, 2026-12-17. The reference implementation is in this repository
-(`protocol/` package, Go). Every client (Fabric mod, Meteor addon, ZenithProxy plugin, bots)
-implements this document; the relay server implements sections 2–5.
+Status: draft, last changed 2026-12-30 (client rules in 6.3 and 6.4 tightened after an audit; the
+wire format is unchanged). The reference implementation is in this repository
+(`crates/relay-protocol` and `crates/relay-client`, Rust). Every client (Fabric mod, ZenithProxy
+plugin, bots) implements this document; the relay server implements sections 2–5.
 
 `PROTO = "2b2t-relay/1"`. All binary values in JSON are **base64url without padding** ("b64").
 Integers in binary layouts are big-endian. `||` means concatenation. `0x00` is a single zero byte.
@@ -14,11 +15,17 @@ UUIDs in JSON are lower-case with dashes; in binary layouts they are their 16 ra
 
 - Private messages between Minecraft accounts, routed through a relay instead of in-game chat.
 - Only the owner of a Minecraft account can connect as that account (Mojang session check).
-- The relay operator cannot read messages and cannot swap a user's keys unnoticed.
+- The relay operator cannot read messages and cannot add or swap device keys: clients only use
+  a device key that carries a Mojang signature, or one the user trusted by hand (6.4).
 - Anyone can run their own relay.
 
-The relay **can see** who messages whom, when, message sizes and IP addresses. It **can** drop
-or delay messages and refuse to serve keys. It **cannot** read, alter or forge messages.
+The relay **can see** who messages whom, when, message sizes, IP addresses, who is online and
+when each device logged in. It **can** drop or delay messages, refuse to serve keys and leave
+devices out of a key list. It **cannot** read, alter or forge messages, as long as clients follow
+section 6.4. The relay is assumed to be hostile in everything clients check.
+
+Other logged-in players can see whether an account is online (5.4) and, through the `created`
+time of its bundles (4.1), roughly when each of its devices last logged in.
 
 Not in version 1: forward secrecy (version 2, section 8), groups/channels (never).
 
@@ -37,7 +44,8 @@ Not in version 1: forward secrecy (version 2, section 8), groups/channels (never
   `queue_full`, `internal`. After an `auth_failed` the server closes the connection.
 - WebSocket upgrades that carry an `Origin` header are refused: browsers always send one,
   Minecraft clients and bots do not, so web pages cannot use a visitor's browser as a client.
-- The server pings every 30 seconds and closes connections that send nothing for 90 seconds.
+- The server pings every 30 seconds and closes connections that send nothing for 90 seconds, or
+  that do not take a frame within 10 seconds.
 
 ---
 
@@ -100,10 +108,11 @@ Each install of a client (one Minecraft instance, one bot) is a **device** with
 - `ik_dh`: X25519 key pair,
 
 stored locally and never uploaded except the public halves. A user may have at most 8 active
-devices; a device stays active while it logs in at least once every 30 days.
+devices; a device stays active while it is connected, and for 30 days after it was last seen.
 
 A device id belongs to the first account that logs in with it; the server refuses it for any
-other account. Queues and connections are always addressed by (account uuid, device id).
+other account, also after the device was revoked or expired. Queues and connections are always
+addressed by (account uuid, device id).
 
 ### 4.1 Bundle
 
@@ -155,9 +164,12 @@ A bundle is **verified** when:
 3. `binding` is valid under `mojang.key`;
 4. `created <= mojang.expires`.
 
-A bundle without `mojang` is **unverified**: usable, but clients show it as such and rely on
-pinning (6.4). A bundle with a `mojang` block that fails 2–4 is rejected by server and clients.
-Clients always verify bundles themselves; the server's `verified` flag is a hint only.
+A bundle without `mojang` is **unverified**. Anyone who controls the relay can make one up for any
+account, so clients use an unverified device only after the user trusted that exact device by
+hand (6.4). A bundle with a `mojang` block that fails 2–4 is rejected by server and clients.
+Clients always verify bundles themselves, with Mojang's keys fetched from Mojang; the server's
+`verified` flag is a hint only. A client that cannot get Mojang's keys treats nothing as verified
+and tries again later.
 
 ---
 
@@ -176,10 +188,19 @@ or `not_found`.
 `{"t":"send","rid":"2","to":"<uuid>","id":"b64(16)","env":"b64(envelope)"}` →
 `{"t":"sent","rid":"2","id":"…","online":<number of target devices currently connected>}`
 
-The server parses only the envelope header (5.4). Every recipient device in it must be an active
+The server parses only the envelope header (6.1). Every recipient device in it must be an active
 device of `to` or another active device of the sender, and must appear once. The server queues the
 envelope for each of those devices, then pushes it to the ones that are online. `env` is at most
 16 KiB after decoding.
+
+Queue rules, per recipient device:
+- A sender with 100 messages waiting for a device loses its own oldest one there to make room.
+- When a device's queue is full (1000), the sender with the most messages in it loses its oldest
+  one. A few accounts therefore cannot keep everyone else out of a queue.
+- A device that was removed in the meantime is skipped.
+
+The request fails with `queue_full` when the sender's queued messages exceed its byte limit or
+the relay's storage limit is reached, and with `not_found` when no device took the message.
 
 ### 5.3 Delivery and acknowledgement
 
@@ -192,23 +213,32 @@ only then does the server delete it from that device's queue. Unacknowledged mes
 re-sent at the next login. Queues hold at most 1000 messages per device and messages expire
 after 7 days.
 
+After login the server sends waiting messages oldest first, 100 at a time. It sends the next 100
+once the client has acknowledged at least 50 since the last batch, so a client must acknowledge
+what it has dealt with to receive the rest.
+
 ### 5.4 Presence
 
 `{"t":"watch","users":["<uuid>",…]}` replaces the watch list (max 200). The server answers with
 `{"t":"presence","uuid":"…","online":true|false}` for each, and again whenever one changes.
+Any logged-in account may watch any other; there is no consent step in version 1.
 
 ### 5.5 Limits (defaults)
 
 | What | Limit |
 |---|---|
 | Connections per IP (IPv6: per /64) | 16 |
+| Connections, whole relay | 4096 |
 | Logins per IP (IPv6: per /64) | 10 per minute |
+| Logins per IPv6 /48 | 60 per minute |
 | Connections per account | 16 |
 | Requests per connection | 10 per second, burst 20 |
 | Messages queued per device | 1000 |
 | Messages queued per sender per device | 100 |
+| Bytes queued per sender, all recipients | 32 MiB |
+| Bytes queued, whole relay | 512 MiB |
 | Messages sent per account | 120 per minute |
-| Login checks sent to Mojang (whole relay) | 20 per second, 32 at once |
+| Login checks sent to Mojang (whole relay) | 20 per second, 32 at once; half of the rate is kept for accounts that have logged in before |
 | Message lifetime in queue | 7 days |
 
 ---
@@ -266,21 +296,32 @@ rest  UTF-8 text, at most 1024 bytes
 The recipient uuid lets the sender's other devices show who a sent message went to without
 trusting the relay, and lets a recipient reject a message that was meant for someone else.
 
+Text is cleaned by the sender before encrypting and by the receiver after decrypting, so that a
+message cannot fake extra chat lines, recolour text or rewrite a terminal: line feed, carriage
+return and tab become a space; all other control characters (Unicode category Cc), `§` (U+00A7),
+U+2028, U+2029, U+202A–U+202E and U+2066–U+2069 are removed. Clients that print to a terminal
+also strip control characters from every name and relay-supplied string they print.
+
 ### 6.4 Receiving
 
 1. Sender identity comes from the server's `from` and `from_device`, then the sender's bundle
    (5.1). The `keys` reply must be for exactly the uuid that was asked for. Decryption only
    succeeds if the sender holds that device's `ik_dh` key.
-2. If the sender's device is not accepted under the pinning rules below, the message is dropped
-   (not shown with a warning).
+2. If the sender's device is not accepted under the trust rules below, the message is dropped
+   and acknowledged; the user is told once per session that a message from an untrusted device
+   was blocked, and how to trust it.
 3. Find your own entry, decrypt, discard on any failure.
 4. Reject if the inner id differs from the outer id, if the inner recipient uuid is not yours
    (unless the message comes from your own account), if the id was seen before, or if the
    timestamp is more than 7 days old or more than 5 minutes in the future. Seen ids must be kept
    on disk for 8 days so a relay cannot replay messages after a restart; if the list is capped,
-   anything at or below the newest forgotten timestamp is rejected.
-5. Acknowledge every message except when processing failed for a temporary reason (e.g. the
-   keys could not be fetched), so it is delivered again later.
+   anything at or below the newest forgotten timestamp is rejected. If the list is missing or
+   unreadable for a device that already existed, the client rejects everything older than two
+   minutes before that moment.
+5. Acknowledge every message except when processing failed for a temporary reason: the sender's
+   keys could not be fetched, the relay answered `internal` or `rate_limited`, or Mojang's keys
+   are not available. Such a message is tried again (the reference clients retry every 20
+   seconds) and is delivered again at the next login if it was never acknowledged.
 6. Bots must check the sender's UUID before acting on a command.
 
 Names and display: the relay is never trusted to say which account a name belongs to. Clients
@@ -292,17 +333,41 @@ for keys by uuid, and show names from their pins or Mojang
 Stale bundles: a device re-signs its bundle at every login, so clients ignore bundles whose
 `created` is more than 31 days old (a relay could otherwise keep serving a revoked device).
 
-Pinning: clients remember `name → uuid` and `uuid → ik_sig keys`, and whether the account has
-ever shown a verified device.
-- A verified device is used and pinned (a new one on a known account is a quiet notice).
-- An unverified device is used only if it is already pinned, or on first contact with an account
-  that has never shown a verified device (trust on first use).
-- Any other new unverified device is **not encrypted to** until the user accepts it (`/trust`).
-  Otherwise a malicious relay could add a device of its own to someone's account and read
-  everything sent to them.
-- A pinned device id whose `ik_sig` changed is refused.
-- A name that now belongs to a different UUID is a warning. `/relay verify <name>` shows a safety
-number: SHA-256 over both users' sorted `ik_sig` keys, first 20 bytes as 5 groups of 8 hex digits.
+**Trust rules.** Clients remember `name → uuid` and, per account, `device id → ik_sig key` with a
+flag saying whether the user trusted that device by hand. For every device in a `keys` reply:
+
+- A bundle that fails verification (4.3) or is stale is ignored.
+- A remembered device id whose `ik_sig` changed is refused, and the user is warned.
+- A verified device is used and remembered (a new one on a known account is a quiet notice).
+- An unverified device is used only if the user trusted that exact device by hand
+  (`/relay trust <name> <device>`, which shows the device ids to choose from). It is never
+  trusted automatically, not on first contact and not for the client's own account: a relay can
+  invent an unverified device for anyone, and a device it adds to your own account would receive
+  a copy of everything you send.
+- At login a client records its own device as trusted, so its own bundle is always accepted.
+- A name that now belongs to a different UUID is shown to the user as a warning, and the old
+  entry for that name is removed.
+
+If the remembered data cannot be read, the client moves the file aside, tells the user and
+starts with nothing trusted by hand; it must not continue silently. Changes are written one at a
+time, each to its own temporary file that then replaces the old one.
+
+**Safety number** (`/relay verify <name>`), the same for both players when they see the same
+devices:
+
+```
+side(uuid, keys) = SHA-256("2b2t-relay/1 safety number" || uuid(16) || keys)
+                   keys = the distinct ik_sig keys (32 bytes each), sorted as byte strings
+number           = SHA-256(side(A) || side(B))      A = the account whose uuid bytes sort first
+shown as           the first 20 bytes, as 5 groups of 8 lower-case hex digits
+```
+
+A side's keys are those of every device the relay lists for that account, whether the client
+uses it or not, leaving out only bundles that are ignored as invalid or stale; for the client's
+own account its own device key is always included. If the relay shows either player a device the other
+does not see, or hides one, the numbers differ. There is no number when a side has no keys.
+Test vector: A = sixteen `0x01` bytes with keys thirty-two `0x01` and thirty-two `0x03`,
+B = sixteen `0x02` bytes with key thirty-two `0x02` → `6ec36040 a19bd84d 77d011a9 51676594 67f6afa1`.
 
 ---
 
@@ -323,7 +388,13 @@ number: SHA-256 over both users' sorted `ik_sig` keys, first 20 bytes as 5 group
 - Key-compromise impersonation: the static-static DH that authenticates senders means that whoever
   steals device R's `ik_dh` private key can also forge messages *to R* that appear to come from
   anyone. Protect key files; version 2's ratchet reduces this window.
-- First contact with an account that has never shown a verified device is trust on first use.
+- An account that cannot get a Mojang profile key has only unverified devices, and every
+  contact has to trust each of them by hand. A message from a device that is not yet trusted is
+  dropped, not kept; the sender has to send it again.
+- A revoked device stays usable by other clients for up to 31 days if the relay keeps serving
+  its last bundle, and a relay can leave devices out of a key list (the safety number shows the
+  second, not the first).
+- Presence and device login times are visible to every logged-in account (5.4, 4.1).
 - A sender could encrypt different text to different devices of the same recipient.
 
 ## 8. Planned for version 2

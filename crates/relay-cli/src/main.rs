@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use relay_client::{Client, ConnectOptions, Endpoints, Event, Pins};
+use relay_client::{Client, ConnectOptions, Endpoints, Event};
 use relay_protocol::device::{DeviceKeys, StoredDeviceKeys};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -38,8 +38,9 @@ const HELP: &str = "commands:
   /r <text>            reply to the last person who messaged you
   /watch <name> ...    get online/offline updates
   /keys <name>         list someone's devices and how far we trust them
-  /trust <name>        trust all current devices of <name>
   /verify <name>       show the safety number to compare with <name>
+  /trust <name> <dev>  use one device of <name> that is not Mojang-verified
+  /untrust <name>      take that back
   /devices             list your own devices
   /quit";
 
@@ -71,12 +72,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let base = args.state_dir.clone().unwrap_or_else(default_state_dir);
     let dir = base.join(endpoints.host()?).join(&profile);
     std::fs::create_dir_all(&dir)?;
-    let keys = load_or_create_keys(&dir.join("device.json"))?;
+    let (keys, new_device) = load_or_create_keys(&dir.join("device.json"))?;
     let pins_path = dir.join("pins.json");
-    let pins: Pins = std::fs::read(&pins_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let (pins, pins_problem) = relay_client::load_pins(&pins_path);
+    if let Some(p) = pins_problem {
+        println!("! {p}");
+    }
 
     println!("connecting to {} ...", args.relay);
     let (client, mut events) = Client::connect(ConnectOptions {
@@ -86,6 +87,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         pins,
         pins_path: Some(pins_path),
         seen_path: Some(dir.join("seen.json")),
+        new_device,
         revoke: args.revoke.clone(),
     })
     .await?;
@@ -94,10 +96,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         client.username(),
         client.uuid(),
         client.device_id(),
+        // Only what the relay reports; other players check the certificate themselves.
         if client.verified() {
-            "Mojang-verified"
+            "the relay reports it as Mojang-verified"
         } else {
-            "unverified"
+            "unverified: others must /trust this device before they can message you"
         }
     );
 
@@ -109,15 +112,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 Some(Event::Message { from_name, from_uuid, to_uuid, text, from_self, warning, .. }) => {
                     let warn = warning.map(|w| format!(" (! {w})")).unwrap_or_default();
                     if from_self {
-                        println!("[relay] you -> {to_uuid}: {text}{warn}");
+                        say(&format!("[relay] you -> {to_uuid}: {text}{warn}"));
                     } else {
-                        println!("[relay] {from_name}: {text}{warn}");
+                        say(&format!("[relay] {from_name}: {text}{warn}"));
                         last_from = Some(from_uuid);
                     }
                 }
-                Some(Event::Presence { uuid, online }) => println!("* {uuid} is {}", if online { "online" } else { "offline" }),
-                Some(Event::Notice(n)) => println!("! {n}"),
-                Some(Event::Disconnected(r)) => { println!("disconnected: {r}"); break; }
+                Some(Event::Presence { uuid, online }) => say(&format!("* {uuid} is {}", if online { "online" } else { "offline" })),
+                Some(Event::Notice(n)) => say(&format!("! {n}")),
+                Some(Event::Disconnected(r)) => { say(&format!("disconnected: {r}")); break; }
                 None => break,
             },
             line = lines.next_line() => {
@@ -171,31 +174,27 @@ async fn handle(client: &Client, line: &str, last_from: &mut Option<String>) -> 
                     peer.username,
                     relay_protocol::format_uuid(&peer.uuid)
                 );
-                for d in &peer.devices {
-                    println!(
-                        "  device {}  {:?}  {}{}",
-                        relay_protocol::b64(&d.bundle.device),
-                        d.trust,
-                        if d.accepted { "trusted" } else { "NOT trusted" },
-                        d.note
-                            .as_ref()
-                            .map(|n| format!("  ({n})"))
-                            .unwrap_or_default()
-                    );
-                }
+                print_devices(&peer);
             }
             "/trust" => {
-                let peer = client.trust(rest).await?;
-                println!(
-                    "trusting {} device(s) of {}",
-                    peer.devices.len(),
-                    peer.username
-                );
+                let Some((who, device)) = rest.split_once(' ') else {
+                    println!("usage: /trust <name> <device>   (devices: /keys <name>)");
+                    return Ok(());
+                };
+                let (peer, id) = client.trust(who, device.trim()).await?;
+                say(&format!("now using device {id} of {}", peer.username));
             }
-            "/verify" => println!(
-                "safety number with {rest}: {}",
-                client.safety_number(rest).await?
-            ),
+            "/untrust" => {
+                let n = client.untrust(rest).await?;
+                say(&format!("removed your trust for {n} device(s) of {rest}"));
+            }
+            "/verify" => {
+                say(&format!(
+                    "safety number with {rest}: {}\ncompare it with them outside the relay; it is the same for both of you.",
+                    client.safety_number(rest).await?
+                ));
+                print_devices(&client.lookup(rest).await?);
+            }
             "/help" => println!("{HELP}"),
             _ => println!("unknown command; /help lists them"),
         }
@@ -203,14 +202,45 @@ async fn handle(client: &Client, line: &str, last_from: &mut Option<String>) -> 
     }
     .await;
     if let Err(e) = result {
-        println!("! {e}");
+        say(&format!("! {e}"));
     }
     !matches!(cmd, "/quit" | "/exit")
 }
 
+/// Prints text that may contain data from the relay or other players. Terminal control
+/// characters are removed, so nobody can redraw the screen or fake other lines.
+fn say(text: &str) {
+    let clean: String = text
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    println!("{clean}");
+}
+
+fn print_devices(peer: &relay_client::Peer) {
+    for d in &peer.devices {
+        say(&format!(
+            "  device {}  {}  {}{}",
+            relay_protocol::b64(&d.bundle.device),
+            match d.trust {
+                relay_protocol::bundle::Trust::Verified => "Mojang-verified",
+                relay_protocol::bundle::Trust::Unverified => "NOT verified",
+            },
+            if d.accepted { "used" } else { "NOT used" },
+            d.note
+                .as_ref()
+                .map(|n| format!("  ({n})"))
+                .unwrap_or_default()
+        ));
+    }
+    if peer.devices.is_empty() {
+        println!("  (no devices)");
+    }
+}
+
 fn report(r: relay_client::SendReport) {
     for n in &r.notes {
-        println!("! {n}");
+        say(&format!("! {n}"));
     }
     if r.online > 0 {
         println!("(delivered to {} online device(s))", r.online);
@@ -227,15 +257,22 @@ fn default_state_dir() -> PathBuf {
         .join("2b2t-relay-cli")
 }
 
-fn load_or_create_keys(path: &Path) -> Result<DeviceKeys, Box<dyn std::error::Error>> {
-    if let Ok(bytes) = std::fs::read(path) {
-        let stored: StoredDeviceKeys = serde_json::from_slice(&bytes)?;
-        return Ok(DeviceKeys::from_stored(&stored)?);
+/// The device keys, and whether they were created just now.
+fn load_or_create_keys(path: &Path) -> Result<(DeviceKeys, bool), Box<dyn std::error::Error>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let stored: StoredDeviceKeys = serde_json::from_slice(&bytes)?;
+            Ok((DeviceKeys::from_stored(&stored)?, false))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let keys = DeviceKeys::generate();
+            let json = serde_json::to_vec_pretty(&keys.to_stored())?;
+            write_private(path, &json)?;
+            Ok((keys, true))
+        }
+        // Never replace keys we merely failed to read.
+        Err(e) => Err(format!("could not read {}: {e}", path.display()).into()),
     }
-    let keys = DeviceKeys::generate();
-    let json = serde_json::to_vec_pretty(&keys.to_stored())?;
-    write_private(path, &json)?;
-    Ok(keys)
 }
 
 /// Writes a file readable only by the current user.

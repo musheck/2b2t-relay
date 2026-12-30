@@ -56,16 +56,26 @@ impl Default for MojangConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
+    /// Connections from one IPv4 address or one IPv6 /64.
     pub connections_per_ip: u32,
+    /// Connections in total. Each costs memory, so this bounds what a flood can use.
+    pub max_connections: u32,
     pub logins_per_ip_per_minute: u32,
+    /// Logins from one IPv6 /48. Whoever holds such a block has 65,536 /64s to rotate through.
+    pub logins_per_prefix_per_minute: u32,
     pub connections_per_account: u32,
     pub requests_per_second: u32,
     pub request_burst: u32,
     pub queue_per_device: u32,
     /// How many undelivered messages one sender may have waiting for one device.
     pub queue_per_sender: u32,
+    /// Megabytes of undelivered messages one sender may have waiting across all recipients.
+    pub queue_sender_mb: u32,
+    /// Megabytes of undelivered messages the relay stores in total. Size this to your disk.
+    pub queue_total_mb: u32,
     pub sends_per_account_per_minute: u32,
-    /// Global cap on login checks sent to Mojang.
+    /// Global cap on login checks sent to Mojang. Half of it is reserved for players who have
+    /// logged in to this relay before, so a flood of made-up names cannot lock them out.
     pub mojang_checks_per_second: u32,
     pub mojang_checks_in_flight: u32,
     pub message_ttl_days: u32,
@@ -78,12 +88,16 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             connections_per_ip: 16,
+            max_connections: 4096,
             logins_per_ip_per_minute: 10,
+            logins_per_prefix_per_minute: 60,
             connections_per_account: 16,
             requests_per_second: 10,
             request_burst: 20,
             queue_per_device: 1000,
             queue_per_sender: 100,
+            queue_sender_mb: 32,
+            queue_total_mb: 512,
             sends_per_account_per_minute: 120,
             mojang_checks_per_second: 20,
             mojang_checks_in_flight: 32,

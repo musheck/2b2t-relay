@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Removes 2B2T Relay. Keeps the data directory (accounts, queued messages) unless --purge.
-# Caddy and cloudflared stay installed; the Caddyfile written by install.sh is removed.
+# Caddy and cloudflared stay installed, with their apt repositories; the Caddyfile written by
+# install.sh is removed. Firewall rules are left as they are.
 set -euo pipefail
 
 PURGE=0
@@ -17,8 +18,15 @@ if [[ -f /etc/caddy/Caddyfile ]] && grep -qF "# managed by 2b2t-relay install.sh
   echo "removed /etc/caddy/Caddyfile and stopped Caddy (apt remove caddy to uninstall it)"
 fi
 if systemctl is-enabled cloudflared >/dev/null 2>&1; then
-  echo "cloudflared is still running; remove it with: cloudflared service uninstall"
+  if [[ -f /etc/cloudflared/2b2t-relay-tunnel.env ]]; then
+    echo "cloudflared is still running; remove it with:"
+    echo "  cloudflared service uninstall && rm -f /etc/cloudflared/2b2t-relay-tunnel.env"
+  else
+    echo "cloudflared is still running; remove it with: cloudflared service uninstall"
+  fi
 fi
+# Rust toolchain that older versions of install.sh --from-source left behind.
+rm -rf /opt/2b2t-relay-rust
 
 rm -rf /etc/2b2t-relay
 if [[ $PURGE -eq 1 ]]; then

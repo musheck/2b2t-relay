@@ -193,10 +193,13 @@ impl ParsedBundle {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Helpers for tests in this and other crates (feature `test-util`).
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing {
     use super::*;
     use rsa::pkcs8::EncodePublicKey;
+    use rsa::signature::RandomizedSigner;
+    use rsa::signature::SignatureEncoding;
     use rsa::RsaPrivateKey;
 
     /// A fake "Mojang" and a player certificate it issued, for tests.
@@ -226,6 +229,12 @@ pub(crate) mod tests {
             },
         )
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub use super::testing::fake_mojang_and_cert;
+    use super::*;
 
     #[test]
     fn unverified_bundle_roundtrip() {

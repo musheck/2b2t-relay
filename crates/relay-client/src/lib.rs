@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use relay_protocol::auth::{device_fingerprint, server_id};
@@ -18,17 +18,22 @@ use relay_protocol::envelope::{open, seal, Envelope, Party, Plaintext};
 use relay_protocol::messages::{ClientMsg, ErrorCode, ServerMsg};
 use relay_protocol::mojang::{MojangKeys, PlayerCertificate};
 use relay_protocol::{
-    b64, format_uuid, format_uuid_plain, parse_uuid, random_bytes, unb64, unb64_fixed, MessageId,
-    Uuid,
+    b64, clean_text, format_uuid, format_uuid_plain, parse_uuid, random_bytes, unb64, unb64_fixed,
+    MessageId, Uuid,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-pub use trust::{safety_number, Pins};
+pub use trust::{safety_number, Pins, TrustError};
 
 const MAX_AGE_MS: i64 = 7 * 86_400_000;
 const MAX_FUTURE_MS: i64 = 5 * 60_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often to ask Mojang for its signing keys again while they are unavailable.
+const MOJANG_RETRY: Duration = Duration::from_secs(30);
+/// How often messages that could not be checked yet are tried again.
+const DEFERRED_RETRY: Duration = Duration::from_secs(20);
+const DEFERRED_MAX: usize = 2000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -40,8 +45,10 @@ pub enum ClientError {
     Relay { code: ErrorCode, msg: String },
     #[error("protocol: {0}")]
     Protocol(String),
-    #[error("{0} has no device we trust yet (see /trust)")]
+    #[error("{0} has no Mojang-verified device on this relay (see /keys and /trust)")]
     NoTrustedDevices(String),
+    #[error("{0}")]
+    Trust(#[from] trust::TrustError),
     #[error("connection closed")]
     Closed,
 }
@@ -104,7 +111,16 @@ impl Endpoints {
         if host.is_empty() {
             return Err(ClientError::Protocol("relay URL has no host".into()));
         }
-        Ok(host.to_ascii_lowercase())
+        let host = host.to_ascii_lowercase();
+        // Without TLS anyone on the network path is "the relay". Only for local testing.
+        if self.relay_url.starts_with("ws://")
+            && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+        {
+            return Err(ClientError::Protocol(
+                "ws:// (no encryption) is only allowed for localhost; use wss://".into(),
+            ));
+        }
+        Ok(host)
     }
 }
 
@@ -164,7 +180,10 @@ struct Inner {
     verified: bool,
     pins: Mutex<Pins>,
     pins_path: Option<PathBuf>,
-    mojang_keys: MojangKeys,
+    /// What pins.json holds now, to skip writes that change nothing.
+    pins_saved: Mutex<Vec<u8>>,
+    /// Mojang's signing keys, and when we last tried to fetch them.
+    mojang_keys: Mutex<(MojangKeys, Instant)>,
     seen: Mutex<seen::SeenCache>,
     seen_path: Option<PathBuf>,
     events: mpsc::Sender<Event>,
@@ -215,6 +234,10 @@ pub struct ConnectOptions {
     /// Where to remember processed message ids, so a relay cannot replay old messages after a
     /// restart. Strongly recommended for bots. None: memory only.
     pub seen_path: Option<PathBuf>,
+    /// True when `keys` were generated just now. A new device has no old messages, so a missing
+    /// replay history is normal. For an existing device a missing or unreadable history makes
+    /// the client refuse everything sent before now, because it could be a replay.
+    pub new_device: bool,
     /// Own devices to remove while logging in.
     pub revoke: Vec<String>,
 }
@@ -252,12 +275,15 @@ impl Client {
         let mojang_keys = match fetch_text(&http, &format!("{}/publickeys", ep.services_url), None)
             .await
         {
-            Ok(t) => MojangKeys::from_publickeys_json(&t).unwrap_or_default(),
-            Err(e) => {
-                notices.push(format!("could not fetch Mojang's public keys ({e}); verified devices will show as unverified"));
-                MojangKeys::default()
-            }
-        };
+            Ok(t) => MojangKeys::from_publickeys_json(&t).map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        }
+        .unwrap_or_else(|e| {
+            notices.push(format!(
+                "could not fetch Mojang's signing keys ({e}); messages wait until they are available"
+            ));
+            MojangKeys::default()
+        });
         let cert = match http
             .post(format!("{}/player/certificates", ep.services_url))
             .header("authorization", &bearer)
@@ -325,24 +351,28 @@ impl Client {
             out: out_tx,
             pending: Mutex::new(HashMap::new()),
             next_rid: AtomicU64::new(1),
-            keys: opts.keys,
             uuid,
             username: profile.name.clone(),
             verified,
             pins: Mutex::new({
                 let mut p = opts.pins;
-                p.note_name(&profile.name, &uuid);
+                notices.extend(p.note_name(&profile.name, &uuid));
+                p.pin_own(&uuid, &opts.keys.device, &opts.keys.ik_sig_public());
                 p
             }),
             pins_path: opts.pins_path,
-            mojang_keys,
-            seen: Mutex::new(
-                opts.seen_path
-                    .as_deref()
-                    .map(seen::SeenCache::load)
-                    .unwrap_or_default(),
-            ),
+            pins_saved: Mutex::new(Vec::new()),
+            mojang_keys: Mutex::new((mojang_keys, Instant::now())),
+            seen: Mutex::new(match opts.seen_path.as_deref() {
+                Some(path) => {
+                    let (cache, problem) = seen::SeenCache::load(path, opts.new_device, now_ms());
+                    notices.extend(problem);
+                    cache
+                }
+                None => seen::SeenCache::default(),
+            }),
             seen_path: opts.seen_path,
+            keys: opts.keys,
             events: ev_tx.clone(),
             http: http.clone(),
             endpoints: opts.endpoints.clone(),
@@ -378,8 +408,29 @@ impl Client {
         };
         let processor = client.clone();
         tokio::spawn(async move {
-            while let Some(m) = msg_rx.recv().await {
-                processor.process_incoming(m).await;
+            // Messages that could not be checked yet (Mojang or the relay had a temporary
+            // problem) are kept here and tried again; they also stay queued on the relay.
+            let mut deferred: std::collections::VecDeque<ServerMsg> = Default::default();
+            let mut retry = tokio::time::interval(DEFERRED_RETRY);
+            loop {
+                tokio::select! {
+                    m = msg_rx.recv() => {
+                        let Some(m) = m else { break };
+                        if let Some(m) = processor.process_incoming(m, deferred.is_empty()).await {
+                            if deferred.len() < DEFERRED_MAX {
+                                deferred.push_back(m);
+                            }
+                        }
+                    }
+                    _ = retry.tick(), if !deferred.is_empty() => {
+                        while let Some(m) = deferred.pop_front() {
+                            if let Some(m) = processor.process_incoming(m, false).await {
+                                deferred.push_front(m);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
         tokio::spawn(async move {
@@ -473,18 +524,64 @@ impl Client {
         }
     }
 
+    /// Tells the user something from code that cannot wait for the event channel.
+    fn notice(&self, text: String) {
+        let _ = self.inner.events.try_send(Event::Notice(text));
+    }
+
+    /// Mojang's signing keys. Without them no device can be verified, so nothing is sent or
+    /// accepted until they are available: this returns a temporary error then.
+    async fn mojang_keys(&self) -> Result<MojangKeys> {
+        {
+            let mut g = self.inner.mojang_keys.lock().expect("lock");
+            if !g.0.is_empty() {
+                return Ok(g.0.clone());
+            }
+            if g.1.elapsed() < MOJANG_RETRY {
+                return Err(ClientError::Mojang(
+                    "Mojang's signing keys are not available yet".into(),
+                ));
+            }
+            g.1 = Instant::now();
+        }
+        let url = format!("{}/publickeys", self.inner.endpoints.services_url);
+        let keys = fetch_text(&self.inner.http, &url, None)
+            .await
+            .and_then(|t| MojangKeys::from_publickeys_json(&t).map_err(|e| e.to_string()))
+            .map_err(|e| {
+                ClientError::Mojang(format!("could not fetch Mojang's signing keys ({e})"))
+            })?;
+        self.inner.mojang_keys.lock().expect("lock").0 = keys.clone();
+        Ok(keys)
+    }
+
     fn save_pins(&self) {
         if let Some(path) = &self.inner.pins_path {
-            let json =
-                serde_json::to_vec_pretty(&*self.inner.pins.lock().expect("lock")).expect("json");
-            let tmp = path.with_extension("tmp");
-            if write_private(&tmp, &json)
-                .and_then(|_| std::fs::rename(&tmp, path))
-                .is_err()
-            {
-                tracing::warn!("could not save pins to {}", path.display());
+            // The lock is held while writing, so saves never overlap or go backwards.
+            let pins = self.inner.pins.lock().expect("lock");
+            let json = serde_json::to_vec_pretty(&*pins).expect("json");
+            let mut saved = self.inner.pins_saved.lock().expect("lock");
+            if *saved == json {
+                return;
+            }
+            if let Err(e) = write_atomic(path, &json) {
+                self.notice(format!(
+                    "could not save {} ({e}); trust changes are lost at restart",
+                    path.display()
+                ));
+            } else {
+                *saved = json;
             }
         }
+    }
+
+    /// Records a Mojang-confirmed name and warns the user if it changed hands.
+    fn note_name(&self, name: &str, uuid: &Uuid) {
+        let warning = self.inner.pins.lock().expect("lock").note_name(name, uuid);
+        if let Some(w) = warning {
+            self.notice(w);
+        }
+        self.save_pins();
     }
 
     /// Resolves a name to a uuid without trusting the relay: pinned names first, then Mojang.
@@ -519,12 +616,12 @@ impl Client {
             .await
             .map_err(net)?;
         let uuid = parse_uuid(&p.id).map_err(|_| ClientError::Mojang("bad uuid".into()))?;
-        self.inner
-            .pins
-            .lock()
-            .expect("lock")
-            .note_name(&p.name, &uuid);
-        self.save_pins();
+        if !relay_protocol::is_valid_username(&p.name) {
+            return Err(ClientError::Mojang(
+                "unusable name in Mojang's reply".into(),
+            ));
+        }
+        self.note_name(&p.name, &uuid);
         Ok(uuid)
     }
 
@@ -552,13 +649,13 @@ impl Client {
                 .json()
                 .await
                 .ok()?;
-            (parse_uuid(&p.id).ok()? == *uuid).then_some(p.name)
+            (parse_uuid(&p.id).ok()? == *uuid && relay_protocol::is_valid_username(&p.name))
+                .then_some(p.name)
         }
         .await;
         match fetched {
             Some(name) => {
-                self.inner.pins.lock().expect("lock").note_name(&name, uuid);
-                self.save_pins();
+                self.note_name(&name, uuid);
                 name
             }
             None => key,
@@ -597,16 +694,18 @@ impl Client {
             ));
         }
         let bundles: Vec<Bundle> = devices.into_iter().map(|d| d.bundle).collect();
-        let decisions = self.inner.pins.lock().expect("lock").evaluate(
-            &uuid,
-            &bundles,
-            &self.inner.mojang_keys,
-            now_ms(),
-        );
+        let mojang_keys = self.mojang_keys().await?;
+        let decisions =
+            self.inner
+                .pins
+                .lock()
+                .expect("lock")
+                .evaluate(&uuid, &bundles, &mojang_keys, now_ms());
         self.save_pins();
         let username = self.display_name(&uuid).await;
         let notes = decisions
             .iter()
+            .filter(|d| d.fresh)
             .filter_map(|d| {
                 d.note
                     .as_ref()
@@ -622,39 +721,59 @@ impl Client {
         })
     }
 
-    /// Accepts every current device of a player.
-    pub async fn trust(&self, user: &str) -> Result<Peer> {
+    /// Trusts one device of a player by hand. `device` is its id, or the start of it, exactly
+    /// as `lookup` lists it: the user approves a device they were shown, never "whatever the
+    /// relay lists right now". Meant for devices that are not Mojang-verified, after comparing
+    /// safety numbers. Returns the player and the full id of the trusted device.
+    pub async fn trust(&self, user: &str, device: &str) -> Result<(Peer, String)> {
         let peer = self.lookup(user).await?;
-        self.inner.pins.lock().expect("lock").trust_all(
+        let id = self.inner.pins.lock().expect("lock").trust_device(
             &peer.uuid,
             &peer.bundles,
-            &self.inner.mojang_keys,
+            device,
             now_ms(),
-        );
+        )?;
         self.save_pins();
-        self.lookup(user).await
+        Ok((self.lookup(user).await?, id))
     }
 
+    /// Takes back every trust given by hand for a player. Returns how many devices that was.
+    pub async fn untrust(&self, user: &str) -> Result<usize> {
+        let peer = self.lookup(user).await?;
+        let n = self.inner.pins.lock().expect("lock").untrust(&peer.uuid);
+        self.save_pins();
+        Ok(n)
+    }
+
+    /// The safety number to compare with a player over another channel. It covers this device
+    /// and every device the relay lists for both accounts, used or not, so both players get
+    /// the same number only if they see the same devices.
     pub async fn safety_number(&self, user: &str) -> Result<String> {
         let peer = self.lookup(user).await?;
-        let theirs: Vec<[u8; 32]> = peer
-            .devices
-            .iter()
-            .filter(|d| d.accepted)
-            .map(|d| d.bundle.ik_sig)
-            .collect();
+        if peer.uuid == self.inner.uuid {
+            return Err(ClientError::Protocol(
+                "a safety number is between you and another player".into(),
+            ));
+        }
+        let theirs: Vec<[u8; 32]> = peer.devices.iter().map(|d| d.bundle.ik_sig).collect();
         let me = self.lookup(&self.uuid()).await?;
-        let mine: Vec<[u8; 32]> = me
-            .devices
-            .iter()
-            .filter(|d| d.accepted)
-            .map(|d| d.bundle.ik_sig)
-            .collect();
-        Ok(safety_number(&mine, &theirs))
+        let mut mine: Vec<[u8; 32]> = me.devices.iter().map(|d| d.bundle.ik_sig).collect();
+        // Our own key comes from this device, never from the relay's list.
+        mine.push(self.inner.keys.ik_sig_public());
+        safety_number(&self.inner.uuid, &mine, &peer.uuid, &theirs).ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "{} has no devices on this relay, so there is nothing to compare",
+                peer.username
+            ))
+        })
     }
 
     /// Encrypts and sends a text message to a player (name or uuid).
     pub async fn send_text(&self, user: &str, text: &str) -> Result<SendReport> {
+        let text = clean_text(text);
+        if text.trim().is_empty() {
+            return Err(ClientError::Protocol("nothing to send".into()));
+        }
         let peer = self.lookup(user).await?;
         let mut notes = peer.notes.clone();
         let mut recipients: Vec<Party> = peer
@@ -691,7 +810,7 @@ impl Client {
             timestamp_ms: now_ms(),
             message_id: id,
             to: peer.uuid,
-            text: text.to_string(),
+            text,
         }
         .encode()
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
@@ -732,39 +851,45 @@ impl Client {
             .map_err(|_| ClientError::Closed)
     }
 
-    async fn process_incoming(&self, m: ServerMsg) {
+    /// Handles one delivered message. Returns it back if it could not be checked yet because
+    /// of a temporary problem: it is then neither confirmed nor shown, and tried again later.
+    async fn process_incoming(&self, m: ServerMsg, announce: bool) -> Option<ServerMsg> {
         let ServerMsg::Msg {
             id,
             from,
             from_device,
             env,
             ..
-        } = m
+        } = &m
         else {
-            return;
+            return None;
         };
-        let result = self.decrypt_incoming(&id, &from, &from_device, &env).await;
-        // Network trouble while fetching keys: leave it queued so it is re-delivered next login.
-        // Anything else (bad crypto, replay, untrusted sender) will never get better: drop it.
-        let transient = matches!(
-            result,
-            Err(ClientError::Net(_) | ClientError::Closed | ClientError::Mojang(_))
-        );
-        if !transient {
-            let _ = self
-                .inner
-                .out
-                .send(Outgoing::Msg(Box::new(ClientMsg::Ack {
-                    ids: vec![id.clone()],
-                })))
-                .await;
+        let result = self.decrypt_incoming(id, from, from_device, env).await;
+        // Temporary trouble (network, Mojang, the relay's storage) must not cost a message:
+        // only confirm, which deletes it on the relay, once the outcome is final.
+        // Bad crypto, a replay or an untrusted sender will never get better: drop those.
+        if let Err(e) = &result {
+            if is_temporary(e) {
+                if announce {
+                    self.notice(format!("a message is waiting: {e}"));
+                }
+                return Some(m);
+            }
         }
+        let _ = self
+            .inner
+            .out
+            .send(Outgoing::Msg(Box::new(ClientMsg::Ack {
+                ids: vec![id.clone()],
+            })))
+            .await;
         let event = match result {
-            Ok(None) => return, // duplicate
+            Ok(None) => return None, // duplicate
             Ok(Some(m)) => m,
             Err(e) => Event::Notice(format!("dropped a message ({e})")),
         };
         let _ = self.inner.events.send(event).await;
+        None
     }
 
     async fn decrypt_incoming(
@@ -816,7 +941,8 @@ impl Client {
             return Err(bad("message was addressed to someone else"));
         }
         let now = now_ms();
-        if now - pt.timestamp_ms > MAX_AGE_MS || pt.timestamp_ms - now > MAX_FUTURE_MS {
+        // Compared without subtracting the sender's value: an extreme timestamp must not overflow.
+        if pt.timestamp_ms < now - MAX_AGE_MS || pt.timestamp_ms > now + MAX_FUTURE_MS {
             return Err(bad("timestamp outside the allowed window"));
         }
         let fresh = self
@@ -830,8 +956,12 @@ impl Client {
             seen::Insert::Duplicate => return Ok(None),
             seen::Insert::TooOld => return Err(bad("older than our replay window")),
         }
+        // A new device of the sender was accepted while receiving: say so, never silently.
+        for n in &peer.notes {
+            self.notice(n.clone());
+        }
         let warning = (decision.trust == Trust::Unverified)
-            .then(|| "sender device is not Mojang-verified (trusted on first use)".to_string());
+            .then(|| "sender device is not Mojang-verified (you trusted it by hand)".to_string());
         Ok(Some(Event::Message {
             id: id.to_string(),
             from_uuid: format_uuid(&from_uuid),
@@ -846,29 +976,93 @@ impl Client {
 
     fn save_seen(&self) {
         if let Some(path) = &self.inner.seen_path {
-            let json = self.inner.seen.lock().expect("lock").to_json();
-            let tmp = path.with_extension("tmp");
-            if write_private(&tmp, &json)
-                .and_then(|_| std::fs::rename(&tmp, path))
-                .is_err()
-            {
-                tracing::warn!("could not save {}", path.display());
+            let seen = self.inner.seen.lock().expect("lock");
+            if let Err(e) = write_atomic(path, &seen.to_json()) {
+                self.notice(format!(
+                    "could not save {} ({e}); old messages could be replayed after a restart",
+                    path.display()
+                ));
             }
         }
     }
 }
 
-/// Writes a file readable only by the current user (pins and seen ids reveal who you talk to).
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+fn is_temporary(e: &ClientError) -> bool {
+    matches!(
+        e,
+        ClientError::Net(_)
+            | ClientError::Closed
+            | ClientError::Mojang(_)
+            | ClientError::Relay {
+                code: ErrorCode::Internal | ErrorCode::RateLimited,
+                ..
+            }
+    )
+}
+
+/// Replaces a file in one step with contents readable only by the current user (pins and seen
+/// ids reveal who you talk to). Each call uses its own temporary file, so two saves can never
+/// mix, and a crash leaves either the old or the new file.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = path.with_file_name(name);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)?.write_all(data)
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Reads saved pins. A file that exists but cannot be read is moved aside (never overwritten)
+/// and reported; the client then starts without saved trust, which is the safe direction:
+/// nothing is trusted that was not verified.
+pub fn load_pins(path: &std::path::Path) -> (Pins, Option<String>) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Pins::default(), None),
+        Err(e) => {
+            return (
+                Pins::default(),
+                Some(format!(
+                    "could not read {} ({e}); starting without saved trust",
+                    path.display()
+                )),
+            )
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(p) => (p, None),
+        Err(e) => {
+            let mut aside = path.as_os_str().to_os_string();
+            aside.push(format!(".corrupt-{}", now_ms()));
+            let _ = std::fs::rename(path, &aside);
+            (
+                Pins::default(),
+                Some(format!(
+                    "{} was damaged ({e}) and has been moved aside; devices you trusted by hand must be trusted again",
+                    path.display()
+                )),
+            )
+        }
+    }
 }
 
 fn short(device: &[u8; 16]) -> String {
@@ -936,6 +1130,10 @@ mod tests {
             Endpoints::mojang("ws://127.0.0.1:8080/ws").host().unwrap(),
             "127.0.0.1"
         );
+        // No TLS is for local testing only.
+        assert!(Endpoints::mojang("ws://relay.example.com/ws")
+            .host()
+            .is_err());
         assert_eq!(
             Endpoints::mojang("ws://[::1]:8080/ws").host().unwrap(),
             "::1"

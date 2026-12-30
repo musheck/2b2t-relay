@@ -57,6 +57,17 @@ pub fn limit_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The IPv6 /48 an address belongs to, for a second, wider login limit. None for IPv4.
+pub fn prefix_key(ip: IpAddr) -> Option<IpAddr> {
+    match limit_key(ip) {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            Some(IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0)))
+        }
+    }
+}
+
 /// One bucket per key (IP prefix, account, ...).
 pub struct PerKey<K> {
     buckets: Mutex<(HashMap<K, Bucket>, Instant)>,
@@ -128,5 +139,9 @@ mod tests {
         assert_ne!(limit_key(a), limit_key(c));
         let mapped: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
         assert_eq!(limit_key(mapped), "1.2.3.4".parse::<IpAddr>().unwrap());
+        // The wider login limit groups a whole /48; IPv4 has none.
+        assert_eq!(prefix_key(a), prefix_key(c));
+        assert_ne!(prefix_key(a), prefix_key("2001:db8:2::1".parse().unwrap()));
+        assert_eq!(prefix_key(mapped), None);
     }
 }

@@ -72,6 +72,7 @@ async fn connect_with(
         pins: Pins::default(),
         pins_path: None,
         seen_path: None,
+        new_device: true,
         revoke,
     })
     .await
@@ -685,4 +686,395 @@ async fn client_refuses_keys_for_a_different_account() {
         .unwrap();
     let err = alice.send_text("Bob", "secret").await.unwrap_err();
     assert!(err.to_string().contains("different account"), "{err}");
+}
+
+// ---- a relay that attacks its users (security audit, findings 1 to 3) ------------------------
+
+use relay_protocol::bundle::Bundle;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// A relay under an attacker's control. It accepts every login, answers `keys` however the
+/// attacker likes, records what clients send through it and can push frames to them.
+struct EvilRelay {
+    url: String,
+    /// (message id, envelope) of everything sent through it.
+    sent: tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>,
+    push: tokio::sync::broadcast::Sender<ServerMsg>,
+}
+
+/// `keys(genuine, asker, asked)` decides the devices shown to `asker` for account `asked`;
+/// `genuine` holds the real bundle of everyone who logged in.
+async fn evil_relay(
+    keys: impl Fn(&HashMap<String, Bundle>, &str, &str) -> Vec<Bundle> + Send + Sync + 'static,
+) -> EvilRelay {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let (sent_tx, sent) = tokio::sync::mpsc::unbounded_channel();
+    let (push, _) = tokio::sync::broadcast::channel::<ServerMsg>(16);
+    let genuine: Arc<Mutex<HashMap<String, Bundle>>> = Default::default();
+    let keys = Arc::new(keys);
+    let push_tx = push.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (keys, genuine, sent_tx) = (keys.clone(), genuine.clone(), sent_tx.clone());
+            let mut pushed = push_tx.subscribe();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let hello = ServerMsg::Hello {
+                    proto: "2b2t-relay/1".into(),
+                    host: "x".into(),
+                    nonce: b64(&[0u8; 32]),
+                    expires_in: 60,
+                };
+                let frame = |m: &ServerMsg| Message::Text(serde_json::to_string(m).unwrap().into());
+                ws.send(frame(&hello)).await.unwrap();
+                let mut me = String::new();
+                loop {
+                    let text = tokio::select! {
+                        m = ws.next() => match m { Some(Ok(Message::Text(t))) => t, _ => break },
+                        Ok(m) = pushed.recv() => { let _ = ws.send(frame(&m)).await; continue }
+                    };
+                    let reply = match serde_json::from_str::<ClientMsg>(text.as_str()).unwrap() {
+                        ClientMsg::Auth { bundle, .. } => {
+                            me = bundle.uuid.clone();
+                            genuine.lock().unwrap().insert(me.clone(), bundle.clone());
+                            ServerMsg::Ready {
+                                uuid: bundle.uuid,
+                                username: "x".into(),
+                                device: bundle.device,
+                                verified: true,
+                            }
+                        }
+                        ClientMsg::Keys { rid, user } => ServerMsg::Keys {
+                            rid,
+                            uuid: user.clone(),
+                            username: "x".into(),
+                            devices: keys(&genuine.lock().unwrap(), &me, &user)
+                                .into_iter()
+                                .map(|bundle| relay_protocol::messages::DeviceInfo {
+                                    bundle,
+                                    verified: true, // the relay lies about this too
+                                })
+                                .collect(),
+                        },
+                        ClientMsg::Send { rid, id, env, .. } => {
+                            let _ =
+                                sent_tx.send((id.clone(), relay_protocol::unb64(&env).unwrap()));
+                            ServerMsg::Sent { rid, id, online: 1 }
+                        }
+                        _ => continue,
+                    };
+                    if ws.send(frame(&reply)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    EvilRelay { url, sent, push }
+}
+
+fn copy_keys(k: &DeviceKeys) -> DeviceKeys {
+    DeviceKeys::from_stored(&k.to_stored()).unwrap()
+}
+
+fn dev_uuid_str(name: &str) -> String {
+    relay_protocol::format_uuid(&relay_server::mojang::fake::dev_uuid(name))
+}
+
+/// Finding 1: the relay answers "your own other devices" with a device it made up, to get a
+/// copy of everything the client sends.
+#[tokio::test]
+async fn relay_cannot_add_itself_as_one_of_my_devices() {
+    let relay = start_relay("").await; // only for its fake Mojang
+    let rogue = DeviceKeys::generate();
+    let rogue_for_relay = copy_keys(&rogue);
+    let mut evil = evil_relay(move |genuine, asker, asked| {
+        let mut out: Vec<Bundle> = genuine.get(asked).into_iter().cloned().collect();
+        if asker == asked {
+            let uuid = relay_protocol::parse_uuid(asked).unwrap();
+            out.push(
+                Bundle::create(&rogue_for_relay, &uuid, relay_server::now_ms(), None).unwrap(),
+            );
+        }
+        out
+    })
+    .await;
+    let (ak, bk) = (DeviceKeys::generate(), DeviceKeys::generate());
+    let (alice, _arx) = connect_with(&relay, &evil.url, "Alice", &ak, vec![])
+        .await
+        .unwrap();
+    let (_bob, _brx) = connect_with(&relay, &evil.url, "Bob", &bk, vec![])
+        .await
+        .unwrap();
+
+    let report = alice
+        .send_text(&dev_uuid_str("Bob"), "stash at 12345 -6789")
+        .await
+        .unwrap();
+    assert_eq!(report.devices, 1, "only Bob's real device gets a copy");
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("not Mojang-verified")),
+        "the user is told about the unknown device: {:?}",
+        report.notes
+    );
+
+    let (id, env) = evil.sent.recv().await.unwrap();
+    let env = relay_protocol::envelope::Envelope::parse(&env).unwrap();
+    let recipients: Vec<_> = env.entries.iter().map(|e| e.recipient_device).collect();
+    assert_eq!(recipients, vec![bk.device]);
+    let alice_uuid = relay_server::mojang::fake::dev_uuid("Alice");
+    let sender = relay_protocol::envelope::Party {
+        uuid: alice_uuid,
+        device: ak.device,
+        ik_dh: ak.ik_dh_public(),
+    };
+    let id: [u8; 16] = relay_protocol::unb64_fixed(&id, "id").unwrap();
+    assert!(
+        relay_protocol::envelope::open(&env, &rogue, &alice_uuid, &sender, &id).is_err(),
+        "the relay's key must not open the message"
+    );
+    // Asking again must not let the fake device in either.
+    let me = alice.lookup(&alice.uuid()).await.unwrap();
+    assert!(me
+        .devices
+        .iter()
+        .any(|d| d.bundle.device == rogue.device && !d.accepted));
+}
+
+/// Finding 2: the relay hides a player's real device and shows its own unverified one, to read
+/// what is sent to that player and to write messages in their name.
+#[tokio::test]
+async fn relay_cannot_stand_in_for_a_player_on_first_contact() {
+    let relay = start_relay("").await;
+    let rogue = DeviceKeys::generate();
+    let rogue_for_relay = copy_keys(&rogue);
+    let bob_uuid = relay_server::mojang::fake::dev_uuid("Bob");
+    let bob = dev_uuid_str("Bob");
+    let bob_for_relay = bob.clone();
+    let mut evil = evil_relay(move |genuine, _asker, asked| {
+        if asked == bob_for_relay {
+            // Bob's real, verified device is withheld.
+            vec![Bundle::create(&rogue_for_relay, &bob_uuid, relay_server::now_ms(), None).unwrap()]
+        } else {
+            genuine.get(asked).into_iter().cloned().collect()
+        }
+    })
+    .await;
+    let ak = DeviceKeys::generate();
+    let (alice, mut arx) = connect_with(&relay, &evil.url, "Alice", &ak, vec![])
+        .await
+        .unwrap();
+    let alice_uuid = relay_server::mojang::fake::dev_uuid("Alice");
+
+    // Nothing is sent to the stand-in device.
+    let err = alice
+        .send_text(&bob, "where is the base?")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::NoTrustedDevices(_)), "{err:?}");
+    assert!(evil.sent.try_recv().is_err());
+
+    // A message written by the relay in Bob's name is blocked, not shown.
+    let forge = |text: &str| {
+        let id = random_bytes::<16>();
+        let pt = relay_protocol::envelope::Plaintext {
+            timestamp_ms: relay_server::now_ms(),
+            message_id: id,
+            to: alice_uuid,
+            text: text.into(),
+        }
+        .encode()
+        .unwrap();
+        let party = relay_protocol::envelope::Party {
+            uuid: alice_uuid,
+            device: ak.device,
+            ik_dh: ak.ik_dh_public(),
+        };
+        let env = relay_protocol::envelope::seal(&rogue, &bob_uuid, &[party], &id, &pt).unwrap();
+        ServerMsg::Msg {
+            id: b64(&id),
+            from: bob.clone(),
+            from_name: "Bob".into(),
+            from_device: b64(&rogue.device),
+            to: relay_protocol::format_uuid(&alice_uuid),
+            ts: relay_server::now_ms(),
+            env: b64(&env.encode()),
+        }
+    };
+    evil.push.send(forge("load my pearl")).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut blocked = false;
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, arx.recv()).await {
+        match ev {
+            Event::Message { text, .. } => panic!("forged message shown: {text}"),
+            Event::Notice(n) if n.contains("blocked") => {
+                blocked = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(blocked);
+
+    // Trusting needs one exact device the user names; it is never "whatever is listed".
+    assert!(alice.trust(&bob, "").await.is_err());
+    let rogue_id = b64(&rogue.device);
+    let (_, trusted) = alice.trust(&bob, &rogue_id[..8]).await.unwrap();
+    assert_eq!(trusted, rogue_id);
+    // Only now is it used, and every message from it carries a warning.
+    evil.push.send(forge("after trust")).unwrap();
+    match next_message(&mut arx).await {
+        Event::Message { text, warning, .. } => {
+            assert_eq!(text, "after trust");
+            assert!(warning.is_some());
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(alice.untrust(&bob).await.unwrap(), 1);
+    assert!(alice.send_text(&bob, "again").await.is_err());
+}
+
+/// Finding 3: with the relay's key on both sides, both players used to see the same safety
+/// number; with no devices at all they saw the same hash of nothing.
+#[tokio::test]
+async fn safety_numbers_differ_when_the_relay_is_in_the_middle() {
+    let relay = start_relay("").await;
+    let rogue = DeviceKeys::generate();
+    let hide_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hide = hide_all.clone();
+    let evil = evil_relay(move |_genuine, _asker, asked| {
+        if hide.load(std::sync::atomic::Ordering::Relaxed) {
+            return vec![];
+        }
+        // Everyone is shown the relay's key, for themselves and for the other player.
+        let uuid = relay_protocol::parse_uuid(asked).unwrap();
+        vec![Bundle::create(&rogue, &uuid, relay_server::now_ms(), None).unwrap()]
+    })
+    .await;
+    let (alice, _arx) = connect_with(&relay, &evil.url, "Alice", &DeviceKeys::generate(), vec![])
+        .await
+        .unwrap();
+    let (bob, _brx) = connect_with(&relay, &evil.url, "Bob", &DeviceKeys::generate(), vec![])
+        .await
+        .unwrap();
+    let a = alice.safety_number(&dev_uuid_str("Bob")).await.unwrap();
+    let b = bob.safety_number(&dev_uuid_str("Alice")).await.unwrap();
+    assert_ne!(a, b, "interception must show up as different numbers");
+
+    hide_all.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(alice.safety_number(&dev_uuid_str("Bob")).await.is_err());
+}
+
+/// With an honest relay both players see the same number.
+#[tokio::test]
+async fn safety_numbers_match_on_an_honest_relay() {
+    let relay = start_relay("").await;
+    let (alice, _arx) = connect(&relay, "Alice", &DeviceKeys::generate())
+        .await
+        .unwrap();
+    let (bob, _brx) = connect(&relay, "Bob", &DeviceKeys::generate())
+        .await
+        .unwrap();
+    let a = alice.safety_number("Bob").await.unwrap();
+    assert_eq!(a, bob.safety_number("Alice").await.unwrap());
+    assert_eq!(a.split(' ').count(), 5);
+}
+
+// ---- server robustness (security audit, findings 4 and 7) -----------------------------------
+
+/// Finding 4: a login whose UUID contains a non-ASCII character crashed the connection task
+/// before it gave its connection slot back; 16 of those locked the address out until restart.
+#[tokio::test]
+async fn malformed_logins_do_not_leak_connection_slots() {
+    let relay = start_relay("connections_per_ip = 4\nlogins_per_ip_per_minute = 1000").await;
+    for _ in 0..12 {
+        let mut ws = raw(&relay).await;
+        let _hello = recv(&mut ws).await;
+        let keys = DeviceKeys::generate();
+        let uuid = relay_server::mojang::fake::dev_uuid("Alice");
+        let mut bundle = Bundle::create(&keys, &uuid, relay_server::now_ms(), None).unwrap();
+        // 32 bytes, but not 32 characters.
+        bundle.uuid = "\u{e9}69a79f444e94726a5befca90e38aaf".into();
+        send(
+            &mut ws,
+            &ClientMsg::Auth {
+                username: "Alice".into(),
+                bundle,
+                revoke: vec![],
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut ws).await,
+            ServerMsg::Error {
+                code: ErrorCode::AuthFailed,
+                ..
+            }
+        ));
+    }
+    // Connections cut off in the middle of the WebSocket handshake give their slot back too.
+    for _ in 0..12 {
+        use tokio::io::AsyncWriteExt;
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", relay.port))
+            .await
+            .unwrap();
+        tcp.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(tcp);
+    }
+    // The address can still connect and log in.
+    let mut ok = false;
+    for _ in 0..50 {
+        if connect(&relay, "Alice", &DeviceKeys::generate())
+            .await
+            .is_ok()
+        {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "the address was locked out");
+}
+
+/// Finding 7: a long backlog is delivered in pages, and all of it arrives.
+#[tokio::test]
+async fn long_backlogs_arrive_completely() {
+    let relay = start_relay(
+        "sends_per_account_per_minute = 1000\nrequests_per_second = 1000\nrequest_burst = 1000\nqueue_per_sender = 1000",
+    )
+    .await;
+    let bk = DeviceKeys::generate();
+    {
+        let (bob, _brx) = connect(&relay, "Bob", &bk).await.unwrap();
+        bob.close().await;
+    }
+    let (alice, _arx) = connect(&relay, "Alice", &DeviceKeys::generate())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..250 {
+        let r = alice
+            .send_text("Bob", &format!("message {i}"))
+            .await
+            .unwrap();
+        assert_eq!(r.online, 0);
+    }
+    let (_bob, mut brx) = connect(&relay, "Bob", &bk).await.unwrap();
+    for i in 0..250 {
+        match next_message(&mut brx).await {
+            Event::Message { text, .. } => assert_eq!(text, format!("message {i}")),
+            _ => unreachable!(),
+        }
+    }
+    assert_no_message(&mut brx).await;
 }

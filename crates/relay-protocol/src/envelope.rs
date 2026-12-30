@@ -289,8 +289,9 @@ impl Plaintext {
         if text_bytes.len() > MAX_TEXT_BYTES {
             return Err(Error::Plaintext("text too long"));
         }
-        let text =
-            String::from_utf8(text_bytes.to_vec()).map_err(|_| Error::Plaintext("not UTF-8"))?;
+        let text = crate::clean_text(
+            std::str::from_utf8(text_bytes).map_err(|_| Error::Plaintext("not UTF-8"))?,
+        );
         Ok(Self {
             timestamp_ms,
             message_id,
