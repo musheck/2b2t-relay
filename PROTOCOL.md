@@ -1,7 +1,7 @@
 # 2B2T Relay protocol, version 1
 
-Status: draft, last changed 2026-12-30 (client rules in 6.3 and 6.4 tightened after an audit; the
-wire format is unchanged). The reference implementation is in this repository
+Status: draft, last changed 2027-01-02 (messages now live for 15 minutes instead of 7 days, and
+at most 10 per sender wait for a device; the wire format is unchanged). The reference implementation is in this repository
 (`crates/relay-protocol` and `crates/relay-client`, Rust). Every client (Fabric mod, ZenithProxy
 plugin, bots) implements this document; the relay server implements sections 2–5.
 
@@ -194,7 +194,7 @@ envelope for each of those devices, then pushes it to the ones that are online. 
 16 KiB after decoding.
 
 Queue rules, per recipient device:
-- A sender with 100 messages waiting for a device loses its own oldest one there to make room.
+- A sender with 10 messages waiting for a device loses its own oldest one there to make room.
 - When a device's queue is full (1000), the sender with the most messages in it loses its oldest
   one. A few accounts therefore cannot keep everyone else out of a queue.
 - A device that was removed in the meantime is skipped.
@@ -210,8 +210,8 @@ the relay's storage limit is reached, and with `not_found` when no device took t
 
 The client answers `{"t":"ack","ids":["…",…]}` once it has processed (or discarded) a message;
 only then does the server delete it from that device's queue. Unacknowledged messages are
-re-sent at the next login. Queues hold at most 1000 messages per device and messages expire
-after 7 days.
+re-sent at the next login. Queues hold at most 10 messages per sender and 1000 per device, and
+a message that has waited for 15 minutes is deleted and no longer delivered.
 
 After login the server sends waiting messages oldest first, 100 at a time. It sends the next 100
 once the client has acknowledged at least 50 since the last batch, so a client must acknowledge
@@ -232,14 +232,14 @@ Any logged-in account may watch any other; there is no consent step in version 1
 | Logins per IP (IPv6: per /64) | 10 per minute |
 | Logins per IPv6 /48 | 60 per minute |
 | Connections per account | 16 |
-| Requests per connection | 10 per second, burst 20 |
+| Requests per connection | 10 per second, burst 20, plus 2 for every message delivered to the client (its key lookup and its `ack`; unused ones are capped at 800) |
 | Messages queued per device | 1000 |
-| Messages queued per sender per device | 100 |
+| Messages queued per sender per device | 10 |
 | Bytes queued per sender, all recipients | 32 MiB |
 | Bytes queued, whole relay | 512 MiB |
 | Messages sent per account | 120 per minute |
 | Login checks sent to Mojang (whole relay) | 20 per second, 32 at once; half of the rate is kept for accounts that have logged in before |
-| Message lifetime in queue | 7 days |
+| Message lifetime in queue | 15 minutes |
 
 ---
 
@@ -313,7 +313,9 @@ also strip control characters from every name and relay-supplied string they pri
 3. Find your own entry, decrypt, discard on any failure.
 4. Reject if the inner id differs from the outer id, if the inner recipient uuid is not yours
    (unless the message comes from your own account), if the id was seen before, or if the
-   timestamp is more than 7 days old or more than 5 minutes in the future. Seen ids must be kept
+   timestamp is more than 5 minutes in the future. A message whose timestamp is more than 15
+   minutes old is discarded and acknowledged without showing it or acting on it; the client
+   says so at most once per sender and session. Seen ids must be kept
    on disk for 8 days so a relay cannot replay messages after a restart; if the list is capped,
    anything at or below the newest forgotten timestamp is rejected. If the list is missing or
    unreadable for a device that already existed, the client rejects everything older than two

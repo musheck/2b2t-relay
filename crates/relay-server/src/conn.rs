@@ -34,6 +34,12 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Queued messages are delivered in pages of this size, the next one once the client has
 /// confirmed half a page, so a full queue is never loaded into memory at once.
 const BACKLOG_PAGE: usize = 100;
+/// Frames a client may send on top of its normal rate for every message delivered to it: one
+/// key lookup for the sender and one confirmation. Without this, a client working through a
+/// backlog (or a busy bot) runs into the rate limit just by receiving.
+const CREDIT_PER_MESSAGE: u32 = 2;
+/// Unused credit is capped, so it cannot be saved up for a large burst later.
+const CREDIT_MAX: u32 = 4 * CREDIT_PER_MESSAGE * BACKLOG_PAGE as u32;
 
 struct Session {
     uuid: Uuid,
@@ -60,6 +66,8 @@ struct Conn {
     tx: mpsc::Sender<ServerMsg>,
     kill: Arc<Notify>,
     bucket: Bucket,
+    /// Extra frames earned by receiving messages, see [`CREDIT_PER_MESSAGE`].
+    credit: u32,
 }
 
 pub async fn run(mut socket: WebSocket, st: Arc<AppState>, ip: IpAddr) {
@@ -75,6 +83,7 @@ pub async fn run(mut socket: WebSocket, st: Arc<AppState>, ip: IpAddr) {
         tx,
         kill: kill.clone(),
         bucket: Bucket::new(limits.request_burst, limits.requests_per_second as f64),
+        credit: 0,
     };
 
     let hello = ServerMsg::Hello {
@@ -104,6 +113,7 @@ pub async fn run(mut socket: WebSocket, st: Arc<AppState>, ip: IpAddr) {
                             Ok(done) => done,
                             Err(e) => (vec![e], Flow::Continue),
                         };
+                        c.delivering(&replies);
                         if send_all(&mut socket, &replies, &kill).await.is_err() { break; }
                         if matches!(flow, Flow::Close) { break; }
                     }
@@ -116,6 +126,7 @@ pub async fn run(mut socket: WebSocket, st: Arc<AppState>, ip: IpAddr) {
                 }
             }
             Some(out) = rx.recv() => {
+                c.delivering(std::slice::from_ref(&out));
                 if send(&mut socket, &out).await.is_err() { break; }
             }
             _ = ping.tick() => {
@@ -161,6 +172,19 @@ async fn send_all(socket: &mut WebSocket, msgs: &[ServerMsg], kill: &Notify) -> 
     Ok(())
 }
 
+/// The request id of a frame that is refused before it is parsed, so the client can match the
+/// refusal to its request instead of waiting for an answer that never comes.
+fn rid_of(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Rid {
+        rid: Option<String>,
+    }
+    serde_json::from_str::<Rid>(text)
+        .ok()?
+        .rid
+        .filter(|r| r.len() <= 64)
+}
+
 fn err(rid: Option<String>, code: ErrorCode, msg: &str) -> ServerMsg {
     ServerMsg::Error {
         rid,
@@ -172,9 +196,33 @@ fn err(rid: Option<String>, code: ErrorCode, msg: &str) -> ServerMsg {
 type Handled = Result<(Vec<ServerMsg>, Flow), ServerMsg>;
 
 impl Conn {
+    /// Grants the frames a client needs to handle the messages about to be sent to it.
+    fn delivering(&mut self, out: &[ServerMsg]) {
+        let n = out
+            .iter()
+            .filter(|m| matches!(m, ServerMsg::Msg { .. }))
+            .count() as u32;
+        self.credit = self
+            .credit
+            .saturating_add(n.saturating_mul(CREDIT_PER_MESSAGE))
+            .min(CREDIT_MAX);
+    }
+
+    /// Whether this connection may send another frame now.
+    fn allowed(&mut self) -> bool {
+        if self.bucket.take() {
+            return true;
+        }
+        if self.credit > 0 {
+            self.credit -= 1;
+            return true;
+        }
+        false
+    }
+
     async fn handle(&mut self, text: &str) -> Handled {
-        if !self.bucket.take() {
-            return Err(err(None, ErrorCode::RateLimited, "slow down"));
+        if !self.allowed() {
+            return Err(err(rid_of(text), ErrorCode::RateLimited, "slow down"));
         }
         let msg: ClientMsg = serde_json::from_str(text)
             .map_err(|_| err(None, ErrorCode::BadRequest, "malformed message"))?;
@@ -417,8 +465,9 @@ impl Conn {
             return vec![];
         };
         let dk = devkey(&s.uuid, &s.device);
+        let not_before = now_ms() - crate::ttls(&self.st.config).0;
         let page = self
-            .blocking(move |s| s.pending(&dk, after, BACKLOG_PAGE))
+            .blocking(move |s| s.pending(&dk, after, BACKLOG_PAGE, not_before))
             .await
             .unwrap_or_else(|e| {
                 tracing::error!("pending: {e}");

@@ -26,7 +26,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub use trust::{safety_number, Pins, TrustError};
 
-const MAX_AGE_MS: i64 = 7 * 86_400_000;
+/// Messages are for the moment: one that took longer than this to arrive is discarded, so a
+/// device that comes back after a while is not flooded, and a bot does not act on old commands.
+pub const MAX_AGE_MS: i64 = 15 * 60_000;
 const MAX_FUTURE_MS: i64 = 5 * 60_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often to ask Mojang for its signing keys again while they are unavailable.
@@ -186,6 +188,8 @@ struct Inner {
     mojang_keys: Mutex<(MojangKeys, Instant)>,
     seen: Mutex<seen::SeenCache>,
     seen_path: Option<PathBuf>,
+    /// Senders whose expired messages were already mentioned (once is enough).
+    expired_noted: Mutex<std::collections::HashSet<Uuid>>,
     events: mpsc::Sender<Event>,
     http: reqwest::Client,
     endpoints: Endpoints,
@@ -372,6 +376,7 @@ impl Client {
                 None => seen::SeenCache::default(),
             }),
             seen_path: opts.seen_path,
+            expired_noted: Mutex::new(Default::default()),
             keys: opts.keys,
             events: ev_tx.clone(),
             http: http.clone(),
@@ -942,8 +947,25 @@ impl Client {
         }
         let now = now_ms();
         // Compared without subtracting the sender's value: an extreme timestamp must not overflow.
-        if pt.timestamp_ms < now - MAX_AGE_MS || pt.timestamp_ms > now + MAX_FUTURE_MS {
-            return Err(bad("timestamp outside the allowed window"));
+        if pt.timestamp_ms > now + MAX_FUTURE_MS {
+            return Err(bad("timestamp is in the future"));
+        }
+        if pt.timestamp_ms < now - MAX_AGE_MS {
+            // Discarded without showing it; mentioned once per sender, not once per message.
+            if self
+                .inner
+                .expired_noted
+                .lock()
+                .expect("lock")
+                .insert(from_uuid)
+            {
+                self.notice(format!(
+                    "discarded messages from {} that were more than {} minutes old",
+                    peer.username,
+                    MAX_AGE_MS / 60_000
+                ));
+            }
+            return Ok(None);
         }
         let fresh = self
             .inner

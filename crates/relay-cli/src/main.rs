@@ -245,7 +245,7 @@ fn report(r: relay_client::SendReport) {
     if r.online > 0 {
         println!("(delivered to {} online device(s))", r.online);
     } else {
-        println!("(recipient offline: queued for up to 7 days)");
+        println!("(recipient offline: it waits for up to 15 minutes)");
     }
 }
 

@@ -10,7 +10,9 @@ chat. Built for the 2b2t community (pearl bots, friends, bases), usable with any
   key, which the relay does not have, and clients only encrypt to devices with such a signature
   (or to a device you chose to trust by hand). See [Security](#security) for what this does and
   does not protect against, and use a client of version 0.2.0 or newer.
-- **Offline delivery.** Messages for someone who is offline wait (encrypted) for up to 7 days.
+- **Short offline delivery.** Messages for someone who is offline wait (encrypted) for up to 15
+  minutes, at most 10 per sender. After that they are discarded: the relay is for talking to
+  people who are around, not a mailbox.
 - **Run your own.** One small Rust binary plus an installer that sets up HTTPS for your domain.
 
 Clients: the [Fabric mod](https://github.com/musheck/2b2t-relay-mod) and the
@@ -141,18 +143,19 @@ max_connections = 4096                # whole relay
 logins_per_ip_per_minute = 10         # IPv6: per /64
 logins_per_prefix_per_minute = 60     # IPv6 only: per /48
 connections_per_account = 16
-requests_per_second = 10
+requests_per_second = 10              # per connection; receiving a message gives 2 extra
 request_burst = 20
 devices_per_account = 8
 device_ttl_days = 30                  # devices not connected for this long are removed
 queue_per_device = 1000               # when full, the sender with the most messages loses its oldest
-queue_per_sender = 100                # per sender, per recipient device; then its own oldest goes
+queue_per_sender = 10                 # per sender, per recipient device; then its own oldest goes
 queue_sender_mb = 32                  # queued bytes per sender, all recipients together
 queue_total_mb = 512                  # queued bytes, whole relay
 sends_per_account_per_minute = 120
 mojang_checks_per_second = 20         # whole relay; half is kept for accounts that logged in before
 mojang_checks_in_flight = 32
-message_ttl_days = 7
+message_ttl_minutes = 15              # undelivered messages are deleted after this; clients discard
+                                      # anything older than 15 minutes anyway
 watch_max = 200
 ```
 

@@ -407,20 +407,32 @@ impl Store {
     }
 
     /// Queued messages for a device with a sequence number above `after`, oldest first.
-    pub fn pending(&self, dk: &DevKey, after: u64, limit: usize) -> Result<Vec<(u64, QueuedMsg)>> {
+    /// Messages queued before `not_before` have expired and are left out; the sweep deletes
+    /// them.
+    pub fn pending(
+        &self,
+        dk: &DevKey,
+        after: u64,
+        limit: usize,
+        not_before: i64,
+    ) -> Result<Vec<(u64, QueuedMsg)>> {
         let tx = self.db.begin_read()?;
         let queue = tx.open_table(QUEUE)?;
         let mut out = Vec::new();
         let Some(from) = after.checked_add(1) else {
             return Ok(out);
         };
-        for item in queue
-            .range(qkey(dk, from).as_slice()..=qkey(dk, u64::MAX).as_slice())?
-            .take(limit)
-        {
+        for item in queue.range(qkey(dk, from).as_slice()..=qkey(dk, u64::MAX).as_slice())? {
             let (k, v) = item?;
+            let m: QueuedMsg = serde_json::from_slice(v.value())?;
+            if m.ts < not_before {
+                continue;
+            }
             let seq = u64::from_be_bytes(k.value()[32..40].try_into().expect("8 bytes"));
-            out.push((seq, serde_json::from_slice(v.value())?));
+            out.push((seq, m));
+            if out.len() == limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -845,7 +857,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            s.pending(&devkey(&alice, &k.device), 0, 10).unwrap().len(),
+            s.pending(&devkey(&alice, &k.device), 0, 10, 0)
+                .unwrap()
+                .len(),
             1
         );
         // After Alice's device is revoked or expires, its id still cannot be taken by another
@@ -869,7 +883,7 @@ mod tests {
     }
 
     fn held_ids(s: &Store, d: &DevKey) -> Vec<String> {
-        s.pending(d, 0, 10_000)
+        s.pending(d, 0, 10_000, 0)
             .unwrap()
             .into_iter()
             .map(|(_, m)| m.id)
@@ -951,13 +965,17 @@ mod tests {
         // Paging: entries after a queue position.
         s.enqueue(&[d1], &msg(&ids[6], &a, 4), &ids[6], &a, l)
             .unwrap();
-        let first = s.pending(&d1, 0, 1).unwrap();
+        let first = s.pending(&d1, 0, 1, 0).unwrap();
         assert_eq!(first.len(), 1);
-        let rest = s.pending(&d1, first[0].0, 10).unwrap();
+        let rest = s.pending(&d1, first[0].0, 10, 0).unwrap();
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].1.id, b64(&ids[6]));
-        assert!(s.pending(&d1, rest[0].0, 10).unwrap().is_empty());
-        assert!(s.pending(&d1, u64::MAX, 10).unwrap().is_empty());
+        assert!(s.pending(&d1, rest[0].0, 10, 0).unwrap().is_empty());
+        assert!(s.pending(&d1, u64::MAX, 10, 0).unwrap().is_empty());
+        // Expired messages are not handed out, even before the sweep has removed them.
+        assert_eq!(s.pending(&d1, 0, 10, 3).unwrap().len(), 1);
+        assert_eq!(s.pending(&d1, 0, 10, 4).unwrap()[0].1.id, b64(&ids[6]));
+        assert!(s.pending(&d1, 0, 10, 5).unwrap().is_empty());
         assert_counters_exact(&s);
         // Expiry empties everything, counters included.
         let (msgs, _) = s.sweep(10_000, 5_000, i64::MAX).unwrap();
@@ -993,7 +1011,7 @@ mod tests {
             s.ack(&live, &[id]).unwrap();
         }
         assert!(held_ids(&s, &live).is_empty());
-        let dead_q = s.pending(&dead, 0, 1000).unwrap();
+        let dead_q = s.pending(&dead, 0, 1000, 0).unwrap();
         assert_eq!(dead_q.len(), 100);
         assert_eq!(dead_q[0].1.ts, 150, "keeps the newest 100");
         assert_counters_exact(&s);
@@ -1024,7 +1042,7 @@ mod tests {
         // The queue is full of the attackers' messages. A friend still gets through, twice.
         assert_eq!(send(100).len(), 1);
         assert_eq!(send(100).len(), 1);
-        let q = s.pending(&d, 0, 1000).unwrap();
+        let q = s.pending(&d, 0, 1000, 0).unwrap();
         assert_eq!(q.len(), 50);
         let friend = relay_protocol::format_uuid(&[100u8; 16]);
         assert_eq!(q.iter().filter(|(_, m)| m.from == friend).count(), 2);

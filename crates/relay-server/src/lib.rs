@@ -116,7 +116,8 @@ pub fn spawn_background(state: &Arc<AppState>) {
     state.mojang.spawn_key_refresh();
     let st = state.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(600));
+        // Every minute: queued messages only live for minutes (limits.message_ttl_minutes).
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
             st.login_limiter.cleanup();
@@ -138,8 +139,10 @@ pub fn spawn_background(state: &Arc<AppState>) {
                     for (uuid, device) in &dead {
                         st.hub.kick_device(&devkey(uuid, device));
                     }
-                    if m + dead.len() > 0 {
+                    if !dead.is_empty() {
                         tracing::info!("expired {m} queued messages and {} devices", dead.len())
+                    } else if m > 0 {
+                        tracing::debug!("expired {m} queued messages")
                     }
                 }
                 Ok(Err(e)) => tracing::error!("sweep failed: {e}"),
@@ -152,10 +155,9 @@ pub fn spawn_background(state: &Arc<AppState>) {
 }
 
 pub fn ttls(c: &Config) -> (i64, i64) {
-    let day = 86_400_000i64;
     (
-        c.limits.message_ttl_days as i64 * day,
-        c.limits.device_ttl_days as i64 * day,
+        c.limits.message_ttl_minutes as i64 * 60_000,
+        c.limits.device_ttl_days as i64 * 86_400_000,
     )
 }
 

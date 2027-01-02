@@ -78,7 +78,12 @@ pub struct Limits {
     /// logged in to this relay before, so a flood of made-up names cannot lock them out.
     pub mojang_checks_per_second: u32,
     pub mojang_checks_in_flight: u32,
-    pub message_ttl_days: u32,
+    /// Minutes an undelivered message waits for its device. Clients discard messages older
+    /// than 15 minutes themselves, so a larger value only stores what nobody will read.
+    pub message_ttl_minutes: u32,
+    /// Replaced by `message_ttl_minutes` and ignored. Still accepted so that config files
+    /// written by older installers load.
+    pub message_ttl_days: Option<u32>,
     pub device_ttl_days: u32,
     pub devices_per_account: u32,
     pub watch_max: u32,
@@ -95,13 +100,14 @@ impl Default for Limits {
             requests_per_second: 10,
             request_burst: 20,
             queue_per_device: 1000,
-            queue_per_sender: 100,
+            queue_per_sender: 10,
             queue_sender_mb: 32,
             queue_total_mb: 512,
             sends_per_account_per_minute: 120,
             mojang_checks_per_second: 20,
             mojang_checks_in_flight: 32,
-            message_ttl_days: 7,
+            message_ttl_minutes: 15,
+            message_ttl_days: None,
             device_ttl_days: 30,
             devices_per_account: 8,
             watch_max: 200,
@@ -145,6 +151,19 @@ impl Config {
             )));
         }
         Ok(())
+    }
+
+    /// Settings that load but no longer do what the file says.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.limits.message_ttl_days.is_some() {
+            out.push(format!(
+                "limits.message_ttl_days is no longer used: undelivered messages are kept for \
+                 limits.message_ttl_minutes ({} minutes). Remove the old line from the config.",
+                self.limits.message_ttl_minutes
+            ));
+        }
+        out
     }
 }
 

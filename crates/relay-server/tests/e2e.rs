@@ -538,6 +538,229 @@ async fn rate_limit_applies() {
 }
 
 #[tokio::test]
+async fn rate_limit_refusals_name_the_request() {
+    let relay = start_relay("requests_per_second = 1\nrequest_burst = 2").await;
+    let mut ws = raw_login(&relay, "Alice", &DeviceKeys::generate()).await;
+    for i in 0..6 {
+        send(
+            &mut ws,
+            &ClientMsg::Keys {
+                rid: Some(format!("r{i}")),
+                user: "Alice".into(),
+            },
+        )
+        .await;
+    }
+    // Every request gets an answer with its own id, refused or not: a client must never be
+    // left waiting for a reply to a request the relay dropped.
+    let mut refused = 0;
+    for i in 0..6 {
+        match recv(&mut ws).await {
+            ServerMsg::Error {
+                rid,
+                code: ErrorCode::RateLimited,
+                ..
+            } => {
+                assert_eq!(rid, Some(format!("r{i}")));
+                refused += 1;
+            }
+            ServerMsg::Keys { rid, .. } => assert_eq!(rid, Some(format!("r{i}"))),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(refused > 0);
+}
+
+/// A device that comes back after a while gets its whole backlog at the normal request limits.
+/// The client asks for the sender's keys and confirms every message, so receiving costs two
+/// frames per message; the relay must not count those against the client.
+#[tokio::test]
+async fn backlog_is_received_at_default_request_limits() {
+    const SENDERS: usize = 12;
+    const EACH: usize = 5;
+    let relay = start_relay("logins_per_ip_per_minute = 100").await;
+    let bk = DeviceKeys::generate();
+    {
+        let (bob, _brx) = connect(&relay, "Bob", &bk).await.unwrap();
+        bob.close().await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for s in 0..SENDERS {
+        let (sender, _rx) = connect(&relay, &format!("Sender{s}"), &DeviceKeys::generate())
+            .await
+            .unwrap();
+        for i in 0..EACH {
+            let r = sender.send_text("Bob", &format!("{s}/{i}")).await.unwrap();
+            assert_eq!(r.online, 0);
+        }
+        sender.close().await;
+    }
+    let (_bob, mut brx) = connect(&relay, "Bob", &bk).await.unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..SENDERS * EACH {
+        match next_message(&mut brx).await {
+            Event::Message { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    // Far below what the plain limit (20 frames, then 10 a second) would allow for 120 frames.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "backlog took {:?}",
+        started.elapsed()
+    );
+    assert_no_message(&mut brx).await;
+}
+
+/// Only a sender's newest messages wait for an offline device (10 by default).
+#[tokio::test]
+async fn only_the_newest_messages_of_a_sender_wait() {
+    let relay = start_relay("requests_per_second = 1000\nrequest_burst = 1000").await;
+    let bk = DeviceKeys::generate();
+    {
+        let (bob, _brx) = connect(&relay, "Bob", &bk).await.unwrap();
+        bob.close().await;
+    }
+    let (alice, _arx) = connect(&relay, "Alice", &DeviceKeys::generate())
+        .await
+        .unwrap();
+    let (carol, _crx) = connect(&relay, "Carol", &DeviceKeys::generate())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..15 {
+        alice.send_text("Bob", &format!("a{i}")).await.unwrap();
+    }
+    carol.send_text("Bob", "c0").await.unwrap();
+    let (_bob, mut brx) = connect(&relay, "Bob", &bk).await.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..11 {
+        match next_message(&mut brx).await {
+            Event::Message { text, .. } => got.push(text),
+            _ => unreachable!(),
+        }
+    }
+    let mut want: Vec<String> = (5..15).map(|i| format!("a{i}")).collect();
+    want.push("c0".into());
+    assert_eq!(got, want);
+    assert_no_message(&mut brx).await;
+}
+
+/// A message that has waited longer than its lifetime is never delivered, also when the
+/// device comes back before the cleanup has deleted it.
+#[tokio::test]
+async fn expired_messages_are_not_delivered() {
+    let relay = start_relay("message_ttl_minutes = 0").await;
+    let bk = DeviceKeys::generate();
+    {
+        let (bob, _brx) = connect(&relay, "Bob", &bk).await.unwrap();
+        bob.close().await;
+    }
+    let (alice, mut arx) = connect(&relay, "Alice", &DeviceKeys::generate())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(alice.send_text("Bob", "too late").await.unwrap().online, 0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (bob, mut brx) = connect(&relay, "Bob", &bk).await.unwrap();
+    assert_no_message(&mut brx).await;
+    // Messages to a device that is online are not affected.
+    bob.send_text("Alice", "hello").await.unwrap();
+    match next_message(&mut arx).await {
+        Event::Message { text, .. } => assert_eq!(text, "hello"),
+        _ => unreachable!(),
+    }
+}
+
+/// The client discards messages that were sent more than 15 minutes ago, whatever the relay
+/// kept: it goes by the sender's signed timestamp, which the relay cannot change.
+#[tokio::test]
+async fn clients_discard_messages_older_than_fifteen_minutes() {
+    let relay = start_relay("").await;
+    let ak = DeviceKeys::generate();
+    let bk = DeviceKeys::generate();
+    let (bob, mut brx) = connect(&relay, "Bob", &bk).await.unwrap();
+    // Alice is a hand-written client here, so that she can date her messages as she likes.
+    let mut alice = raw_login(&relay, "Alice", &ak).await;
+    bob.trust("Alice", &b64(&ak.device)[..8]).await.unwrap();
+    let alice_uuid = relay_server::mojang::fake::dev_uuid("Alice");
+    let bob_uuid = relay_server::mojang::fake::dev_uuid("Bob");
+    let to_bob = relay_protocol::envelope::Party {
+        uuid: bob_uuid,
+        device: bk.device,
+        ik_dh: bk.ik_dh_public(),
+    };
+    let now = relay_server::now_ms();
+    for (i, (age_min, text)) in [(16, "old 1"), (60, "old 2"), (14, "recent")]
+        .into_iter()
+        .enumerate()
+    {
+        let id = random_bytes::<16>();
+        let pt = relay_protocol::envelope::Plaintext {
+            timestamp_ms: now - age_min * 60_000,
+            message_id: id,
+            to: bob_uuid,
+            text: text.into(),
+        }
+        .encode()
+        .unwrap();
+        let env = relay_protocol::envelope::seal(
+            &ak,
+            &alice_uuid,
+            std::slice::from_ref(&to_bob),
+            &id,
+            &pt,
+        )
+        .unwrap();
+        send(
+            &mut alice,
+            &ClientMsg::Send {
+                rid: Some(i.to_string()),
+                to: relay_protocol::format_uuid(&bob_uuid),
+                id: b64(&id),
+                env: b64(&env.encode()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut alice).await,
+            ServerMsg::Sent { online: 1, .. }
+        ));
+    }
+    // Only the recent one is shown, and the old ones are mentioned once, not once each.
+    let mut notes = 0;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), brx.recv())
+            .await
+            .expect("timed out")
+            .expect("closed");
+        match ev {
+            Event::Message { text, .. } => {
+                assert_eq!(text, "recent");
+                break;
+            }
+            Event::Notice(n) if n.contains("15 minutes old") => notes += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(notes, 1);
+    assert_no_message(&mut brx).await;
+}
+
+#[tokio::test]
+async fn old_config_files_still_load() {
+    let config: Config = toml::from_str(
+        "public_host = \"relay.example\"\n[limits]\nqueue_per_device = 1000\nmessage_ttl_days = 7\n",
+    )
+    .unwrap();
+    assert_eq!(relay_server::ttls(&config).0, 15 * 60_000);
+    assert_eq!(config.limits.queue_per_sender, 10);
+    assert_eq!(config.warnings().len(), 1);
+    let config: Config = toml::from_str("public_host = \"relay.example\"\n").unwrap();
+    assert!(config.warnings().is_empty());
+}
+
+#[tokio::test]
 async fn device_ids_cannot_be_squatted() {
     let relay = start_relay("").await;
     let ak = DeviceKeys::generate();

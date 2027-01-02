@@ -65,6 +65,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 c.public_host,
                 c.listen
             );
+            for w in c.warnings() {
+                println!("note: {w}");
+            }
             Ok(())
         }
         Cmd::Serve { config } => {
@@ -75,6 +78,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 c.listen,
                 c.public_host
             );
+            for w in c.warnings() {
+                tracing::warn!("{w}");
+            }
             let state = relay_server::build_state(c)?;
             relay_server::serve(state, None).await?;
             Ok(())

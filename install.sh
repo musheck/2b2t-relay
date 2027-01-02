@@ -27,7 +27,7 @@ CLOUDFLARED_REPO="https://pkg.cloudflare.com/cloudflared any main"
 
 RELAY_REPO="${RELAY_REPO:-musheck/2b2t-relay}"
 # The release this script installs. CI checks that it matches the version in Cargo.toml.
-RELAY_VERSION="${RELAY_VERSION:-v0.2.0}"
+RELAY_VERSION="${RELAY_VERSION:-v0.2.1}"
 
 SERVICE_USER="relay2b2t"
 BIN="/usr/local/bin/2b2t-relay"
@@ -405,7 +405,8 @@ connections_per_ip = 16
 logins_per_ip_per_minute = 10
 devices_per_account = 8
 queue_per_device = 1000
-message_ttl_days = 7
+queue_per_sender = 10
+message_ttl_minutes = 15
 EOF
   install -m 0640 -o root -g "$SERVICE_USER" "$tmp" "$CONF"
   rm -f "$tmp"
